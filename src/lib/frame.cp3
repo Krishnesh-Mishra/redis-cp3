@@ -1,0 +1,111 @@
+// redis-cp3 - RESP frames: a concrete class tree (values crossing function
+// boundaries need a C++ representation, so no ambient unions).
+
+import { sliceRange, lineEnd, toInt } from "../utils/strings.cp3";
+
+export const KIND_NIL = 0;     // RESP2 nil ($-1 / *-1)
+export const KIND_BOOL = 1;    // RESP3 + RESP2 non-standard; parsed but unused for now
+export const KIND_INT = 2;     // :123\r\n
+export const KIND_STRING = 3;  // +OK\r\n and $<n>\r\npayload\r\n
+export const KIND_ARRAY = 4;   // *<n>\r\n...
+export const KIND_ERROR = 5;   // -ERR ...\r\n
+
+export class Frame {
+  kind!: number;
+  text!: string;    // string payload, or the error message for KIND_ERROR
+  num!: number;     // integer payload for KIND_INT
+  flag!: boolean;   // payload for KIND_BOOL
+  kids!: Frame[];   // elements for KIND_ARRAY
+  next!: number;    // set by the parser: byte offset just past this frame
+
+  constructor(kind: number, text: string, num: number, flag: boolean, kids: Frame[], next: number) {
+    this.kind = kind;
+    this.text = text;
+    this.num = num;
+    this.flag = flag;
+    this.kids = kids;
+    this.next = next;
+  }
+}
+
+const MAX_BULK_BYTES = 512 * 1024 * 1024; // 512 MiB sanity cap
+const MAX_ARRAY_ITEMS = 16 * 1024 * 1024; // sanity cap
+const MAX_FRAME_DEPTH = 128;
+
+function newKids(): Frame[] {
+  const kids: Frame[] = [];
+  return kids;
+}
+
+function newFrame(kind: number, text: string, num: number, flag: boolean, next: number): Frame {
+  return new Frame(kind, text, num, flag, newKids(), next);
+}
+
+// Sentinel for "the buffer does not yet hold a complete frame" (next === -1).
+function noComplete(): Frame {
+  return new Frame(KIND_NIL, "", 0, false, newKids(), -1);
+}
+
+// Parses one RESP frame starting at `offset`. Returns undefined when the
+// buffer does not yet hold a complete frame; throws on malformed input.
+export function parseFrame(buffer: string, offset: number, depth: number): Frame {
+  if (offset >= buffer.length) return noComplete();
+  if (depth > MAX_FRAME_DEPTH) throw new Error("redis: RESP frame nesting too deep");
+
+  const marker = buffer.charAt(offset);
+
+  if (marker === "+" || marker === "-" || marker === ":") {
+    const end = lineEnd(buffer, offset + 1);
+    if (end === -1) return noComplete();
+    const text = sliceRange(buffer, offset + 1, end);
+    const next = end + 2;
+    if (marker === "+") return new Frame(KIND_STRING, text, 0, false, newKids(), next);
+    if (marker === "-") return new Frame(KIND_ERROR, text, 0, false, newKids(), next);
+    return new Frame(KIND_INT, "", toInt(text), false, newKids(), next);
+  }
+
+  if (marker === "$") {
+    const end = lineEnd(buffer, offset + 1);
+    if (end === -1) return noComplete();
+    const header = sliceRange(buffer, offset + 1, end);
+    const length = toInt(header);
+    if (length === -1) return new Frame(KIND_NIL, "", 0, false, newKids(), end + 2); // RESP2 nil bulk
+    if (length > MAX_BULK_BYTES) throw new Error("redis: bulk string too large (" + header + ")");
+    const dataStart = end + 2;
+    const dataEnd = dataStart + length;
+    if (buffer.length < dataEnd + 2) return noComplete(); // wait for more bytes
+    if (buffer.charAt(dataEnd) !== "\r" || buffer.charAt(dataEnd + 1) !== "\n") {
+      throw new Error("redis: malformed RESP bulk string (missing CRLF terminator)");
+    }
+    return new Frame(KIND_STRING, sliceRange(buffer, dataStart, dataEnd), 0, false, newKids(), dataEnd + 2);
+  }
+
+  if (marker === "*") {
+    const end = lineEnd(buffer, offset + 1);
+    if (end === -1) return noComplete();
+    const header = sliceRange(buffer, offset + 1, end);
+    const count = toInt(header);
+    if (count === -1) return new Frame(KIND_NIL, "", 0, false, newKids(), end + 2); // RESP2 nil array
+    if (count > MAX_ARRAY_ITEMS) throw new Error("redis: array header too large (" + header + ")");
+    const kids = newKids();
+    let pos = end + 2;
+    for (let i = 0; i < count; i = i + 1) {
+      const frame = parseFrame(buffer, pos, depth + 1);
+      if (frame.next === -1) return noComplete(); // incomplete
+      kids.push(frame);
+      pos = frame.next;
+    }
+    return new Frame(KIND_ARRAY, "", 0, false, kids, pos);
+  }
+
+  throw new Error("redis: unknown RESP frame marker '" + marker + "'");
+}
+
+export function encodeCommand(args: string[]): string {
+  let out = "*" + String(args.length) + "\r\n";
+  for (const arg of args) {
+    // arg.length counts bytes (CP3 strings are UTF-8 bytes), which is what RESP wants
+    out = out + "$" + String(arg.length) + "\r\n" + arg + "\r\n";
+  }
+  return out;
+}

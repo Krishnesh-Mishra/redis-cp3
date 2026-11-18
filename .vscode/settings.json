@@ -1,0 +1,10 @@
+{
+    "json.schemas": [
+        {
+            "fileMatch": [
+                "package.json"
+            ],
+            "url": "file:///c%3A/Users/Krishnesh/.vscode/extensions/cp3.cp3-vscode-0.2.4/schemas/cp3-package.schema.json"
+        }
+    ]
+}

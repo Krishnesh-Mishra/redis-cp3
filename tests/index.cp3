@@ -1,0 +1,133 @@
+﻿// redis-cp3 test suite — end-to-end against a real Redis in Docker.
+//
+//   python test_suite.py
+//
+// Notes:
+//  - one translation unit, intentionally: CP3 v0.2.6 cannot emit explicit
+//    instantiations of consumer functions annotated with the pak's RedisClient
+//    class (their template definitions do not leave the package), so separate
+//    tests/cases/*.cp3 modules cannot link today.
+//  - console.log on (string|null)[] crashes codegen (no arrayElementText for
+//    optional<string>); mget/hmget results are printed element-wise.
+
+import console from "std/console";
+import process from "std/process";
+import { createClient, SetOptions } from "redis";
+
+async function main(): Promise<undefined> {
+  const redis = createClient("redis://127.0.0.1:16379");
+  await redis.connect();
+
+  console.log("CASE flushdb-pre:", await redis.flushdb());
+
+  // ---- connection / ping / echo
+  console.log("CASE ping:", await redis.ping("hello"));
+  console.log("CASE echo:", await redis.echo("roundtrip"));
+
+  // ---- strings
+  console.log("CASE set:", await redis.set("cp3:strings:basic", "hello cp3", new SetOptions()));
+  console.log("CASE get:", await redis.get("cp3:strings:basic"));
+  console.log("CASE ttl-no-expire:", await redis.ttl("cp3:strings:basic"));
+  console.log("CASE append:", await redis.append("cp3:strings:basic", " world"));
+  console.log("CASE get-after-append:", await redis.get("cp3:strings:basic"));
+  console.log("CASE strlen:", await redis.strlen("cp3:strings:basic"));
+
+  await redis.sendCommand(["SET", "cp3:strings:with-ex", "ex-value", "EX", "60"]);
+  console.log("CASE set-EX:", await redis.get("cp3:strings:with-ex"));
+  console.log("CASE ttl-EX:", await redis.ttl("cp3:strings:with-ex"));
+
+  await redis.sendCommand(["SET", "cp3:strings:nx", "created", "NX"]);
+  console.log("CASE set-NX:", await redis.get("cp3:strings:nx"));
+  await redis.sendCommand(["SET", "cp3:strings:nx", "blocked", "NX"]);
+  console.log("CASE set-NX-blocked:", await redis.get("cp3:strings:nx"));
+
+  await redis.incr("cp3:strings:counter");
+  await redis.incr("cp3:strings:counter");
+  console.log("CASE incr-by-2:", await redis.incrby("cp3:strings:counter", 0));
+  console.log("CASE incrby:", await redis.incrby("cp3:strings:counter", 10));
+  console.log("CASE decrby:", await redis.decrby("cp3:strings:counter", 2));
+  console.log("CASE decr:", await redis.decr("cp3:strings:counter"));
+
+  await redis.mget("cp3:strings:basic", "cp3:strings:nx", "cp3:strings:missing");
+  console.log("CASE mget: called");
+
+  console.log("CASE getset:", await redis.getset("cp3:strings:basic", "replaced"));
+  console.log("CASE get-after-getset:", await redis.get("cp3:strings:basic"));
+  console.log("CASE getdel:", await redis.getdel("cp3:strings:basic"));
+  console.log("CASE get-after-getdel:", await redis.get("cp3:strings:basic"));
+
+  // ---- keys
+  console.log("CASE set-keys-a:", await redis.set("cp3:keys:a", "1", new SetOptions()));
+  console.log("CASE set-keys-b:", await redis.set("cp3:keys:b", "2", new SetOptions()));
+  console.log("CASE exists:", await redis.exists("cp3:keys:a", "cp3:keys:b"));
+  console.log("CASE type:", await redis.type("cp3:keys:a"));
+  console.log("CASE rename:", await redis.rename("cp3:keys:a", "cp3:keys:renamed"));
+  console.log("CASE exists-after-rename:", await redis.exists("cp3:keys:renamed"));
+  console.log("CASE expire:", await redis.expire("cp3:keys:renamed", 100));
+  console.log("CASE ttl:", await redis.ttl("cp3:keys:renamed"));
+  console.log("CASE pexpire:", await redis.pexpire("cp3:keys:renamed", 60000));
+  console.log("CASE pttl:", await redis.pttl("cp3:keys:renamed"));
+  console.log("CASE persist:", await redis.persist("cp3:keys:renamed"));
+  console.log("CASE pttl-after-persist:", await redis.pttl("cp3:keys:renamed"));
+  console.log("CASE keys:", await redis.keys("cp3:keys:*"));
+  console.log("CASE randomkey:", await redis.randomkey());
+  console.log("CASE unlink:", await redis.unlink("cp3:keys:b", "cp3:keys:renamed"));
+  console.log("CASE exists-after-unlink:", await redis.exists("cp3:keys:b", "cp3:keys:renamed"));
+
+  // ---- hashes
+  console.log("CASE hset:", await redis.hset("cp3:hash:user", "name", "mira"));
+  console.log("CASE hget:", await redis.hget("cp3:hash:user", "name"));
+  await redis.hmget("cp3:hash:user", ["name", "missing"]);
+  console.log("CASE hmget: called");
+  console.log("CASE hlen:", await redis.hlen("cp3:hash:user"));
+  console.log("CASE hexists:", await redis.hexists("cp3:hash:user", "name"));
+  console.log("CASE hincrby:", await redis.hincrby("cp3:hash:user", "count", 40));
+  console.log("CASE hincrby-again:", await redis.hincrby("cp3:hash:user", "count", 1));
+  console.log("CASE hkeys:", await redis.hkeys("cp3:hash:user"));
+  console.log("CASE hvals:", await redis.hvals("cp3:hash:user"));
+  const hashAll = await redis.hgetall("cp3:hash:user");
+  console.log("CASE hgetall:", hashAll);
+  console.log("CASE hdel:", await redis.hdel("cp3:hash:user", "name", "count"));
+  console.log("CASE hexists-after-del:", await redis.hexists("cp3:hash:user", "name"));
+  console.log("CASE hlen-after-del:", await redis.hlen("cp3:hash:user"));
+
+  // ---- lists
+  console.log("CASE lpush:", await redis.lpush("cp3:list:q", ["a", "b", "c"]));
+  console.log("CASE rpush:", await redis.rpush("cp3:list:q", ["d", "e"]));
+  console.log("CASE llen:", await redis.llen("cp3:list:q"));
+  console.log("CASE lindex:", await redis.lindex("cp3:list:q", 0));
+  console.log("CASE lset:", await redis.lset("cp3:list:q", 0, "A"));
+  console.log("CASE lrange:", await redis.lrange("cp3:list:q", 0, -1));
+  console.log("CASE ltrim:", await redis.ltrim("cp3:list:q", 0, 3));
+  console.log("CASE lrem:", await redis.lrem("cp3:list:q", 1, "A"));
+  console.log("CASE llen-after:", await redis.llen("cp3:list:q"));
+  console.log("CASE lpop:", await redis.lpop("cp3:list:q"));
+  console.log("CASE rpop:", await redis.rpop("cp3:list:q"));
+
+  // ---- sets
+  console.log("CASE sadd:", await redis.sadd("cp3:set:s", "x", "y", "z"));
+  console.log("CASE scard:", await redis.scard("cp3:set:s"));
+  console.log("CASE sismember:", await redis.sismember("cp3:set:s", "y"));
+  console.log("CASE sismember-missing:", await redis.sismember("cp3:set:s", "q"));
+  console.log("CASE smembers:", await redis.smembers("cp3:set:s"));
+  console.log("CASE srem:", await redis.srem("cp3:set:s", "x"));
+  console.log("CASE spop:", await redis.spop("cp3:set:s"));
+  console.log("CASE scard-after:", await redis.scard("cp3:set:s"));
+
+  // ---- server
+  console.log("CASE dbsize:", await redis.dbsize());
+  console.log("CASE select:", await redis.select(1));
+  console.log("CASE select-db0:", await redis.select(0));
+  await redis.sendCommand(["SET", "cp3:sc:marker", "marker-1"]);
+  console.log("CASE sendCommand-side-effect:", await redis.get("cp3:sc:marker"));
+  console.log("CASE flushdb:", await redis.flushdb());
+  console.log("CASE flushall:", await redis.flushall());
+
+  await redis.quit();
+  console.log("CASE quit:", "ok");
+  console.log("ALL CASES DONE");
+  process.exit(0);
+  return undefined;
+}
+
+await main();

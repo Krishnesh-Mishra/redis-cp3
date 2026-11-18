@@ -1,0 +1,17 @@
+// redis-cp3 - value flatteners (std optionals are not union members, so
+// flatten explicitly at boundaries).
+
+export function flatString(s: string | undefined, fallback: string): string {
+  const t: string | undefined = s;
+  return t ?? fallback;
+}
+
+export function flatNumber(n: number | undefined, fallback: number): number {
+  const t: number | undefined = n;
+  return t ?? fallback;
+}
+
+export function flatBool(b: boolean | undefined, fallback: boolean): boolean {
+  const t: boolean | undefined = b;
+  return t ?? fallback;
+}

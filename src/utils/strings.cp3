@@ -1,0 +1,32 @@
+// redis-cp3 - small string helpers (std slices etc. return nullable strings)
+
+export function sliceFrom(buffer: string, start: number): string {
+  const s = buffer.slice(start);
+  return s ?? "";
+}
+
+export function sliceRange(buffer: string, start: number, end: number): string {
+  const s = buffer.slice(start, end);
+  return s ?? "";
+}
+
+export function lineEnd(buffer: string, offset: number): number {
+  const pattern = "\r\n";
+  for (let i = offset; i + 1 < buffer.length; i = i + 1) {
+    if (buffer.charAt(i) === "\r" && buffer.charAt(i + 1) === "\n") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function toInt(text: string): number {
+  const n = parseInt(text);
+  if (n === null) {
+    throw new Error("redis: invalid integer '" + text + "'");
+  }
+  if (n === undefined) {
+    throw new Error("redis: invalid integer '" + text + "'");
+  }
+  return n;
+}

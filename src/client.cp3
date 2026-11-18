@@ -1,0 +1,590 @@
+﻿// redis-cp3 - the RedisClient (TCP lifecycle, RESP dispatch, typed commands)
+
+import { PendingCommand, Fifo, newFifo, makePendingCommand } from "./que/fifo.cp3";
+import { Map } from "std/collections";
+import { connectTcp } from "std/network";
+
+import { sliceFrom } from "./utils/strings.cp3";
+import { flatString, flatNumber } from "./utils/flatten.cp3";
+import { CreateClientOptions, SetOptions } from "./types/options.cp3";
+import { Frame, KIND_STRING, KIND_ERROR, parseFrame, encodeCommand } from "./lib/frame.cp3";
+import { asNumber, asBoolean, asString, asStringOrNull, asStringArray, asNullableStringArray } from "./lib/reply.cp3";
+import { parseRedisUrl } from "./connection/url.cp3";
+// ---------------------------------------------------------------------------
+// The client
+// ---------------------------------------------------------------------------
+
+export class RedisClient {
+  /** Event bus: "connect" | "ready" | "error" (err: string) | "end". */
+  bus!: EventEmitter;
+
+  // The live socket is captured by these closures at connect() time (native
+  // handles can't be stored in class fields; closures over them can).
+  sockWrite!: (text: string) => undefined;
+  sockEnd!: () => undefined;
+  sockClose!: () => undefined;
+  pending!: Fifo;
+  offline!: Fifo;
+  state!: string;             // "closed" | "connecting" | "ready" | "end"
+  buffer!: string;
+  host!: string;
+  port!: number;
+  username: string | undefined = undefined;
+  password: string | undefined = undefined;
+  database: number | undefined = undefined;
+  connectTimeout!: number;
+  lastSocketErrorMessage!: string;
+
+  constructor(options: CreateClientOptions) {
+    this.bus = new EventEmitter();
+    this.sockWrite = (text: string): undefined => undefined;
+    this.sockEnd = (): undefined => undefined;
+    this.sockClose = (): undefined => undefined;
+    this.pending = newFifo();
+    this.offline = newFifo();
+    this.state = "closed";
+    this.buffer = "";
+
+    const url = options.url;
+    const parsed = parseRedisUrl(url);
+    this.host = parsed.host;
+    if (options.host.length > 0) {
+      this.host = options.host;
+    }
+    this.port = parsed.port;
+    if (options.port > 0) {
+      this.port = options.port;
+    }
+    this.username = parsed.username;
+    if (options.username.length > 0) {
+      this.username = options.username;
+    }
+    this.password = parsed.password;
+    if (options.password.length > 0) {
+      this.password = options.password;
+    }
+    this.database = parsed.database;
+    if (options.database >= 0) {
+      this.database = options.database;
+    }
+    this.connectTimeout = options.connectTimeout;
+    this.lastSocketErrorMessage = '';
+  }
+
+  // --- events ---------------------------------------------------------------
+
+  on(event: string, listener: (...args: object[]) => undefined): undefined {
+    this.bus.on(event, listener);
+    return undefined;
+  }
+
+  once(event: string, listener: (...args: object[]) => undefined): undefined {
+    this.bus.once(event, listener);
+    return undefined;
+  }
+
+  off(event: string, listener: (...args: object[]) => undefined): undefined {
+    this.bus.off(event, listener);
+    return undefined;
+  }
+
+  // --- connection lifecycle --------------------------------------------------
+
+  async connect(): Promise<undefined> {
+    if (this.state !== "closed") {
+      throw new Error("redis: connect() was already called (state: " + this.state + ")");
+    }
+    this.state = "connecting";
+
+    const parts = Promise.withResolvers<undefined>();
+    let settled = false;
+    const fail = (err: Error): undefined => {
+      if (settled) return undefined;
+      settled = true;
+      this.forceClose(err);
+      parts.reject(err);
+      return undefined;
+    };
+
+    const sock = connectTcp({ host: this.host, port: this.port, timeout: this.connectTimeout });
+    this.sockWrite = (text: string): undefined => { sock.write(text); return undefined; };
+    this.sockEnd = (): undefined => { try { sock.end(); } catch (err) { return undefined; } return undefined; };
+    this.sockClose = (): undefined => { try { sock.close(); } catch (err) { return undefined; } return undefined; };
+
+    sock.on("error", (err): undefined => {
+      const message = `${err}`;
+      this.lastSocketErrorMessage = message;
+      this.bus.emit("error", message);
+      if (this.state !== "ready") fail(new Error(message));
+      return undefined;
+    });
+    sock.on("close", (): undefined => {
+      this.onSocketClose();
+      if (!settled && this.state !== "ready") {
+        settled = true;
+        parts.reject(new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: connection closed before ready"));
+      }
+      return undefined;
+    });
+    sock.on("connect", (): undefined => {
+      this.onTcpConnect().then((ok: boolean): undefined => {
+        if (settled) return undefined;
+        settled = true;
+        if (ok) {
+          parts.resolve(undefined);
+        } else {
+          parts.reject(new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: handshake failed"));
+        }
+        return undefined;
+      });
+      return undefined;
+    });
+    sock.on("data", (chunk): undefined => {
+      this.onData(chunk);
+      return undefined;
+    });
+
+    return await parts.promise;
+  }
+
+  async disconnect(): Promise<undefined> {
+    this.forceClose(new Error("redis: disconnect() called"));
+    return undefined;
+  }
+
+  async quit(): Promise<string> {
+    if (this.state !== "ready") {
+      this.forceClose(new Error("redis: client not connected"));
+      return "OK";
+    }
+    const reply = await this.sendCommand(["QUIT"]);
+    this.forceClose(new Error("redis: QUIT sent; closing"));
+    return reply.kind === KIND_STRING ? reply.text : "OK";
+  }
+
+  // --- command plumbing -----------------------------------------------------
+
+  /** Low-level: run a raw command, get the raw Frame (or an Error rejection). */
+  sendCommand(args: string[]): Promise<Frame> {
+    const parts = Promise.withResolvers<Frame>();
+    const cmd = new PendingCommand(
+      args,
+      (value: Frame): undefined => { parts.resolve(value); return undefined; },
+      (error: Error): undefined => { parts.reject(error); return undefined; },
+      true,
+    );
+
+    if (this.state === "ready") {
+      this.writeRaw(args);
+      this.pending.push(cmd);
+    } else if (this.state === "connecting") {
+      this.offline.push(cmd);
+    } else {
+      parts.reject(new Error("redis: client is closed; call connect() first"));
+    }
+    return parts.promise;
+  }
+
+  // --- typed commands --------------------------------------------------------
+
+  async ping(message: string): Promise<string> {
+    return asString(await this.sendCommand(["PING", message]));
+  }
+
+  async echo(message: string): Promise<string> {
+    return asString(await this.sendCommand(["ECHO", message]));
+  }
+
+  async set(key: string, value: string, options: SetOptions): Promise<string | null> {
+    const args = ["SET", key, value];
+    if (options.EX > 0) { args.push("EX", String(options.EX)); }
+    if (options.PX > 0) { args.push("PX", String(options.PX)); }
+    if (options.EXAT > 0) { args.push("EXAT", String(options.EXAT)); }
+    if (options.PXAT > 0) { args.push("PXAT", String(options.PXAT)); }
+    if (options.KEEPTTL) { args.push("KEEPTTL"); }
+    if (options.NX) { args.push("NX"); }
+    if (options.XX) { args.push("XX"); }
+    if (options.GET) { args.push("GET"); }
+    return asStringOrNull(await this.sendCommand(args));
+  }
+
+  async get(key: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["GET", key]));
+  }
+
+  async getset(key: string, value: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["GETSET", key, value]));
+  }
+
+  async getdel(key: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["GETDEL", key]));
+  }
+
+  async mget(...keys: string[]): Promise<(string | null)[]> {
+    return asNullableStringArray(await this.sendCommand(["MGET", ...keys]));
+  }
+
+  async append(key: string, value: string): Promise<number> {
+    return asNumber(await this.sendCommand(["APPEND", key, value]));
+  }
+
+  async strlen(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["STRLEN", key]));
+  }
+
+  async incr(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["INCR", key]));
+  }
+
+  async decr(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["DECR", key]));
+  }
+
+  async incrby(key: string, increment: number): Promise<number> {
+    return asNumber(await this.sendCommand(["INCRBY", key, String(increment)]));
+  }
+
+  async decrby(key: string, decrement: number): Promise<number> {
+    return asNumber(await this.sendCommand(["DECRBY", key, String(decrement)]));
+  }
+
+  async exists(...keys: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["EXISTS", ...keys]));
+  }
+
+  async unlink(...keys: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["UNLINK", ...keys]));
+  }
+
+  async del(...keys: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["DEL", ...keys]));
+  }
+
+  async type(key: string): Promise<string> {
+    return asString(await this.sendCommand(["TYPE", key]));
+  }
+
+  async rename(key: string, newKey: string): Promise<string> {
+    return asString(await this.sendCommand(["RENAME", key, newKey]));
+  }
+
+  async expire(key: string, seconds: number): Promise<boolean> {
+    return asBoolean(await this.sendCommand(["EXPIRE", key, String(seconds)]));
+  }
+
+  async pexpire(key: string, milliseconds: number): Promise<boolean> {
+    return asBoolean(await this.sendCommand(["PEXPIRE", key, String(milliseconds)]));
+  }
+
+  async persist(key: string): Promise<boolean> {
+    return asBoolean(await this.sendCommand(["PERSIST", key]));
+  }
+
+  async ttl(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["TTL", key]));
+  }
+
+  async pttl(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["PTTL", key]));
+  }
+
+  async keys(pattern: string): Promise<string[]> {
+    return asStringArray(await this.sendCommand(["KEYS", pattern]));
+  }
+
+  async randomkey(): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["RANDOMKEY"]));
+  }
+
+  async dbsize(): Promise<number> {
+    return asNumber(await this.sendCommand(["DBSIZE"]));
+  }
+
+  async flushdb(): Promise<string> {
+    return asString(await this.sendCommand(["FLUSHDB"]));
+  }
+
+  async flushall(): Promise<string> {
+    return asString(await this.sendCommand(["FLUSHALL"]));
+  }
+
+  async select(index: number): Promise<string> {
+    return asString(await this.sendCommand(["SELECT", String(index)]));
+  }
+
+  // lists
+
+  async lpush(key: string, values: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["LPUSH", key, ...values]));
+  }
+
+  async rpush(key: string, values: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["RPUSH", key, ...values]));
+  }
+
+  async lpop(key: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["LPOP", key]));
+  }
+
+  async rpop(key: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["RPOP", key]));
+  }
+
+  async llen(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["LLEN", key]));
+  }
+
+  async lindex(key: string, index: number): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["LINDEX", key, String(index)]));
+  }
+
+  async lset(key: string, index: number, value: string): Promise<string> {
+    return asString(await this.sendCommand(["LSET", key, String(index), value]));
+  }
+
+  async lrem(key: string, count: number, value: string): Promise<number> {
+    return asNumber(await this.sendCommand(["LREM", key, String(count), value]));
+  }
+
+  async ltrim(key: string, start: number, stop: number): Promise<string> {
+    return asString(await this.sendCommand(["LTRIM", key, String(start), String(stop)]));
+  }
+
+  async lrange(key: string, start: number, stop: number): Promise<string[]> {
+    return asStringArray(await this.sendCommand(["LRANGE", key, String(start), String(stop)]));
+  }
+
+  // hashes
+
+  async hset(key: string, field: string, value: string): Promise<number> {
+    return asNumber(await this.sendCommand(["HSET", key, field, value]));
+  }
+
+  async hget(key: string, field: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["HGET", key, field]));
+  }
+
+  async hmget(key: string, fields: string[]): Promise<(string | null)[]> {
+    return asNullableStringArray(await this.sendCommand(["HMGET", key, ...fields]));
+  }
+
+  async hgetall(key: string): Promise<Map<string, string>> {
+    const reply = await this.sendCommand(["HGETALL", key]);
+    const out = new Map<string, string>();
+    const flat = asStringArray(reply);
+    if (flat.length % 2 !== 0) {
+      throw new Error("redis: HGETALL reply had an odd number of field/value elements");
+    }
+    for (let i = 0; i < flat.length; i = i + 2) {
+      out.set(flat[i], flat[i + 1]);
+    }
+    return out;
+  }
+
+  async hdel(key: string, ...fields: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["HDEL", key, ...fields]));
+  }
+
+  async hexists(key: string, field: string): Promise<boolean> {
+    return asBoolean(await this.sendCommand(["HEXISTS", key, field]));
+  }
+
+  async hlen(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["HLEN", key]));
+  }
+
+  async hkeys(key: string): Promise<string[]> {
+    return asStringArray(await this.sendCommand(["HKEYS", key]));
+  }
+
+  async hvals(key: string): Promise<string[]> {
+    return asStringArray(await this.sendCommand(["HVALS", key]));
+  }
+
+  async hincrby(key: string, field: string, increment: number): Promise<number> {
+    return asNumber(await this.sendCommand(["HINCRBY", key, field, String(increment)]));
+  }
+
+  // sets
+
+  async sadd(key: string, ...members: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["SADD", key, ...members]));
+  }
+
+  async srem(key: string, ...members: string[]): Promise<number> {
+    return asNumber(await this.sendCommand(["SREM", key, ...members]));
+  }
+
+  async smembers(key: string): Promise<string[]> {
+    return asStringArray(await this.sendCommand(["SMEMBERS", key]));
+  }
+
+  async sismember(key: string, member: string): Promise<boolean> {
+    return asBoolean(await this.sendCommand(["SISMEMBER", key, member]));
+  }
+
+  async scard(key: string): Promise<number> {
+    return asNumber(await this.sendCommand(["SCARD", key]));
+  }
+
+  async spop(key: string): Promise<string | null> {
+    return asStringOrNull(await this.sendCommand(["SPOP", key]));
+  }
+
+  // --- internals --------------------------------------------------------------
+
+  private writeRaw(args: string[]): undefined {
+    if (this.state !== "ready" && this.state !== "connecting") {
+      throw new Error("redis: socket is not connected");
+    }
+    this.sockWrite(encodeCommand(args));
+    return undefined;
+  }
+
+  private onTcpConnect(): Promise<boolean> {
+    return (async (): Promise<boolean> => {
+      this.bus.emit("connect");
+      const user = this.username;
+      const pass = this.password;
+      const db = this.database;
+      try {
+        if (pass !== undefined) {
+          const passText = flatString(pass, "");
+          if (user !== undefined) {
+            const userText = flatString(user, "");
+            await this.sendRaw(["AUTH", userText, passText]);
+          } else {
+            await this.sendRaw(["AUTH", passText]);
+          }
+        }
+        if (db !== undefined) {
+          const dbNumber = flatNumber(db, 0);
+          await this.sendRaw(["SELECT", String(dbNumber)]);
+        }
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error("redis: handshake failed");
+        this.lastSocketErrorMessage = error.message;
+        this.bus.emit("error", error.message);
+        return false;
+      }
+      this.state = "ready";
+      this.flushOffline();
+      this.bus.emit("ready");
+      return true;
+    })();
+  }
+
+  private sendRaw(args: string[]): Promise<Frame> {
+    const parts = Promise.withResolvers<Frame>();
+    this.writeRaw(args);
+    const cmd = makePendingCommand(
+      args,
+      (value: Frame): undefined => { parts.resolve(value); return undefined; },
+      (error: Error): undefined => { parts.reject(error); return undefined; },
+    );
+    this.pending.push(cmd);
+    return parts.promise;
+  }
+
+  private flushOffline(): undefined {
+    while (true) {
+      const cmd = this.offline.pop();
+      if (cmd.real !== false) {
+        this.writeRaw(cmd.args);
+        this.pending.push(cmd);
+      } else {
+        break;
+      }
+    }
+    return undefined;
+  }
+
+  private onData(chunk): undefined {
+    this.buffer = this.buffer + chunk;
+
+    for (;;) {
+      try {
+        const frame = parseFrame(this.buffer, 0, 0);
+        if (frame.next !== -1) {
+          this.buffer = sliceFrom(this.buffer, frame.next);
+
+          const cmd = this.pending.pop();
+          if (cmd.real !== false) {
+            if (frame.kind === KIND_ERROR) {
+              cmd.reject(new Error(frame.text));
+            } else {
+              cmd.resolve(frame);
+            }
+          } else {
+            this.bus.emit("error", "redis: reply with no matching command (protocol desync)");
+          }
+        } else {
+          break; // incomplete frame: wait for more bytes
+        }
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error("redis: protocol error");
+        this.protocolError(error);
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+
+  private onSocketClose(): undefined {
+    if (this.state === "end") return undefined; // forceClose already finalized
+    this.state = "end";
+    const error = new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: connection closed");
+    while (true) {
+      const cmd = this.pending.pop();
+      if (cmd.real !== false) {
+        cmd.reject(error);
+      } else {
+        break;
+      }
+    }
+    while (true) {
+      const cmd = this.offline.pop();
+      if (cmd.real !== false) {
+        cmd.reject(error);
+      } else {
+        break;
+      }
+    }
+    this.bus.emit("end");
+    return undefined;
+  }
+
+  private forceClose(reason: Error): undefined {
+    if (this.state === "end") return undefined;
+    this.state = "end";
+    this.sockEnd();
+    this.sockClose();
+    while (true) {
+      const cmd = this.pending.pop();
+      if (cmd.real !== false) {
+        cmd.reject(reason);
+      } else {
+        break;
+      }
+    }
+    while (true) {
+      const cmd = this.offline.pop();
+      if (cmd.real !== false) {
+        cmd.reject(reason);
+      } else {
+        break;
+      }
+    }
+    this.bus.emit("end");
+    return undefined;
+  }
+
+  private protocolError(error: Error): undefined {
+    this.lastSocketErrorMessage = error.message;
+    this.bus.emit("error", error.message);
+    this.forceClose(error);
+    return undefined;
+  }
+}
+
+

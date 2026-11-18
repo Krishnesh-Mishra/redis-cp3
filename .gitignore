@@ -1,0 +1,15 @@
+﻿# build output
+.cp3/
+
+# packaged artifacts
+*.cp3pak
+
+# test artifacts (docker output, install cache)
+tests/.cp3/
+tests/packages/
+tests/lock.json
+err.log
+
+# OS/editor
+.DS_Store
+Thumbs.db

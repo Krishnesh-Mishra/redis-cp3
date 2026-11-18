@@ -1,0 +1,27 @@
+﻿{
+  "name": "redis",
+  "version": "0.1.0",
+  "type": "package",
+  "description": "CP3 Redis client (node-redis-style). RESP2 over raw TCP. Install via GitHub release / cp3 install.",
+  "main": "src/main.cp3",
+  "typeSystem": "typescript",
+  "scripts": {
+    "build": "cp3 build",
+    "check": "cp3 check src/main.cp3",
+    "test": "python ../test_suite.py"
+  },
+  "keywords": [
+    "redis",
+    "client",
+    "node-redis",
+    "resp",
+    "tcp",
+    "cp3"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Krishnesh-Mishra/redis-cp3.git"
+  },
+  "homepage": "https://github.com/Krishnesh-Mishra/redis-cp3#readme"
+}

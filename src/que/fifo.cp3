@@ -1,0 +1,73 @@
+// redis-cp3 - command FIFO and pending command plumbing
+
+import { Frame } from "../lib/frame.cp3";
+
+// A pending command is a promise plus its settlement callbacks. Class values
+// lower cleanly; optionals do not, so instead of `undefined` for "queue is
+// empty" we use a sentinel on the class itself.
+export class PendingCommand {
+  args!: string[];
+  resolve!: (value: Frame) => undefined;
+  reject!: (error: Error) => undefined;
+  real!: boolean;
+
+  constructor(args: string[], resolve: (value: Frame) => undefined, reject: (error: Error) => undefined, real: boolean) {
+    this.args = args;
+    this.resolve = resolve;
+    this.reject = reject;
+    this.real = real;
+  }
+}
+
+function emptyArgs(): string[] {
+  const args: string[] = [];
+  return args;
+}
+
+export function makePendingCommand(args: string[], resolve: (value: Frame) => undefined, reject: (error: Error) => undefined): PendingCommand {
+  return new PendingCommand(args, resolve, reject, true);
+}
+
+// Empty-queue sentinel. Class value, not undefined; allocated per call to keep
+// the pak's symbol table free of mutable module-scope state.
+function noPendingSentinel(): PendingCommand {
+  return new PendingCommand(
+    emptyArgs(),
+    (value: Frame): undefined => undefined,
+    (error: Error): undefined => undefined,
+    false,
+  );
+}
+
+// head-pointer queue; cheaper than shift() at large tail sizes. Class-only
+// return type: the empty queue yields a shared sentinel with `real: false`.
+export class Fifo {
+  items!: PendingCommand[];
+  head!: number;
+
+  constructor() {
+    const empty: PendingCommand[] = [];
+    this.items = empty;
+    this.head = 0;
+  }
+
+  push(item: PendingCommand): undefined {
+    this.items.push(item);
+    return undefined;
+  }
+
+  pop(): PendingCommand {
+    if (this.head >= this.items.length) return noPendingSentinel();
+    const item = this.items[this.head];
+    this.head = this.head + 1;
+    if (this.head >= 32 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head) ?? this.items;
+      this.head = 0;
+    }
+    return item;
+  }
+}
+
+export function newFifo(): Fifo {
+  return new Fifo();
+}

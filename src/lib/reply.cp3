@@ -1,0 +1,58 @@
+// redis-cp3 - reply unwrapping: Frame -> friendly CP3 values
+
+import { Frame, KIND_NIL, KIND_INT, KIND_STRING, KIND_ARRAY } from "./frame.cp3";
+
+export function asNumber(frame: Frame): number {
+  if (frame.kind !== KIND_INT) throw new Error("redis: expected an integer reply");
+  return frame.num;
+}
+
+export function asBoolean(frame: Frame): boolean {
+  return asNumber(frame) === 1;
+}
+
+export function asString(frame: Frame): string {
+  if (frame.kind !== KIND_STRING) throw new Error("redis: expected a string reply");
+  return frame.text;
+}
+
+export function asStringOrNull(frame: Frame): string | null {
+  if (frame.kind === KIND_NIL) return null;
+  return asString(frame);
+}
+
+export function asStringArray(frame: Frame): string[] {
+  if (frame.kind === KIND_NIL) {
+    const empty: string[] = [];
+    return empty;
+  }
+  if (frame.kind !== KIND_ARRAY) throw new Error("redis: expected an array reply");
+  const out: string[] = [];
+  for (const kid of frame.kids) {
+    if (kid.kind !== KIND_STRING) throw new Error("redis: expected string elements in array reply");
+    out.push(kid.text);
+  }
+  return out;
+}
+
+// NIL box for `string | null` element positions: a plain `null` lowers to
+// nullptr and `arrayPush` wants optional<string> — route through a local.
+function noneString(): string | null {
+  const none: string | null = null;
+  return none;
+}
+
+export function asNullableStringArray(frame: Frame): (string | null)[] {
+  if (frame.kind === KIND_NIL) {
+    const empty: (string | null)[] = [];
+    return empty;
+  }
+  if (frame.kind !== KIND_ARRAY) throw new Error("redis: expected an array reply");
+  const out: (string | null)[] = [];
+  for (const kid of frame.kids) {
+    if (kid.kind === KIND_NIL) { out.push(noneString()); continue; }
+    if (kid.kind !== KIND_STRING) throw new Error("redis: expected string elements in array reply");
+    out.push(kid.text);
+  }
+  return out;
+}

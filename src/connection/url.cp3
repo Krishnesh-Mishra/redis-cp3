@@ -1,0 +1,51 @@
+// redis-cp3 - redis:// URL normalization
+
+import { URL } from "std/url";
+import { sliceRange, sliceFrom, toInt } from "../utils/strings.cp3";
+
+export class NormalizedUrl {
+  host!: string;
+  port!: number;
+  username: string | undefined = undefined;
+  password: string | undefined = undefined;
+  database: number | undefined = undefined;
+
+  constructor(host: string, port: number, username: string | undefined, password: string | undefined, database: number | undefined) {
+    this.host = host;
+    this.port = port;
+    this.username = username;
+    this.password = password;
+    this.database = database;
+  }
+}
+
+export function parseRedisUrl(raw: string): NormalizedUrl {
+  let url = raw;
+  if (url.indexOf("://") === -1) url = "redis://" + url;
+
+  const schemeEnd = url.indexOf("://");
+  const scheme = sliceRange(url, 0, schemeEnd).toLowerCase();
+  if (scheme !== "redis") {
+    throw new Error("redis: unsupported scheme '" + scheme + "://' (only redis:// is supported; rediss:// / TLS is not implemented)");
+  }
+
+  const parsed = new URL(url);
+  const host = parsed.hostname.length > 0 ? parsed.hostname : "127.0.0.1";
+  const port = parsed.port.length > 0 ? toInt(parsed.port) : 6379;
+  const username = parsed.username.length > 0 ? parsed.username : undefined;
+  const password = parsed.password.length > 0 ? parsed.password : undefined;
+
+  let database: number | undefined = undefined;
+  const path = parsed.pathname;
+  if (path.length > 1) {
+    const digits = sliceFrom(path, 1);
+    for (const ch of digits) {
+      if (ch < "0" || ch > "9") {
+        throw new Error("redis: invalid database index in url path '" + path + "'");
+      }
+    }
+    database = toInt(digits);
+  }
+
+  return new NormalizedUrl(host, port, username, password, database);
+}

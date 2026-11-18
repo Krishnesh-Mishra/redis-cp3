@@ -1,0 +1,38 @@
+// redis-cp3 - public option classes (concrete classes with member defaults;
+// CP3 cannot build a dispatch shape from all-optional interfaces).
+
+export class CreateClientOptions {
+  /** Full URL. Default: redis://127.0.0.1:6379 */
+  url: string = "redis://127.0.0.1:6379";
+  /** Explicit host; overrides any host part of `url`. Empty string = use URL host. */
+  host: string = "";
+  /** Explicit port; overrides any port part of `url`. Zero = use URL port (or 6379). */
+  port: number = 0;
+  /** Redis 6+ ACL username. Empty string = no AUTH or AUTH password only. */
+  username: string = "";
+  /** Password (used with `username` as Redis 6 ACL auth, alone as AUTH password). */
+  password: string = "";
+  /** Database index to SELECT after connecting. Negative = do not SELECT. */
+  database: number = -1;
+  /** TCP connect timeout in milliseconds. Default: 10000 */
+  connectTimeout: number = 10000;
+}
+
+export class SetOptions {
+  /** Expire after this many seconds. Zero = flag not set. */
+  EX: number = 0;
+  /** Expire after this many milliseconds. Zero = flag not set. */
+  PX: number = 0;
+  /** Expire at this absolute Unix time in seconds. Zero = flag not set. */
+  EXAT: number = 0;
+  /** Expire at this absolute Unix time in milliseconds. Zero = flag not set. */
+  PXAT: number = 0;
+  /** Keep the existing TTL instead of dropping it. */
+  KEEPTTL: boolean = false;
+  /** Only set if the key does not exist. */
+  NX: boolean = false;
+  /** Only set if the key already exists. */
+  XX: boolean = false;
+  /** Return the old value instead of "OK". */
+  GET: boolean = false;
+}
