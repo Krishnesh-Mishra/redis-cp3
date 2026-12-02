@@ -2,14 +2,16 @@
 
 import { PendingCommand, Fifo, newFifo, makePendingCommand } from "./que/fifo.cp3";
 import { Map } from "std/collections";
+import Math from "std/math";
 import { connectTcp } from "std/network";
 
-import { sliceFrom } from "./utils/strings.cp3";
+import { sliceFrom, sliceRange, toInt } from "./utils/strings.cp3";
 import { flatString, flatNumber } from "./utils/flatten.cp3";
 import { CreateClientOptions, SetOptions } from "./types/options.cp3";
-import { Frame, KIND_STRING, KIND_ERROR, parseFrame, encodeCommand } from "./lib/frame.cp3";
+import { Frame, KIND_STRING, KIND_ARRAY, KIND_ERROR, parseFrame, encodeCommand } from "./lib/frame.cp3";
 import { asNumber, asBoolean, asString, asStringOrNull, asStringArray, asNullableStringArray } from "./lib/reply.cp3";
 import { parseRedisUrl } from "./connection/url.cp3";
+
 // ---------------------------------------------------------------------------
 // The client
 // ---------------------------------------------------------------------------
@@ -34,6 +36,10 @@ export class RedisClient {
   database: number | undefined = undefined;
   connectTimeout!: number;
   lastSocketErrorMessage!: string;
+  concurrency!: number;
+  poolWorkers!: RedisClient[];
+  poolCursor!: number;
+  pubsubMode!: boolean;
 
   constructor(options: CreateClientOptions) {
     this.bus = new EventEmitter();
@@ -42,6 +48,9 @@ export class RedisClient {
     this.sockClose = (): undefined => undefined;
     this.pending = newFifo();
     this.offline = newFifo();
+    this.poolWorkers = [];
+    this.poolCursor = 0;
+    this.pubsubMode = false;
     this.state = "closed";
     this.buffer = "";
 
@@ -68,6 +77,7 @@ export class RedisClient {
       this.database = options.database;
     }
     this.connectTimeout = options.connectTimeout;
+    this.concurrency = options.concurrency;
     this.lastSocketErrorMessage = '';
   }
 
@@ -88,13 +98,55 @@ export class RedisClient {
     return undefined;
   }
 
+  onMessage(listener: (channel: string, message: string) => undefined): undefined {
+    this.bus.on("message", (packed: string): undefined => {
+      const separator = packed.indexOf(":");
+      const channelLength = toInt(sliceRange(packed, 0, separator));
+      const channelStart = separator + 1;
+      const channel = sliceRange(packed, channelStart, channelStart + channelLength);
+      const message = sliceFrom(packed, channelStart + channelLength);
+      listener(channel, message);
+      return undefined;
+    });
+    return undefined;
+  }
+
+  onPatternMessage(listener: (pattern: string, channel: string, message: string) => undefined): undefined {
+    this.bus.on("pmessage", (packed: string): undefined => {
+      const firstSeparator = packed.indexOf(":");
+      const patternLength = toInt(sliceRange(packed, 0, firstSeparator));
+      const patternStart = firstSeparator + 1;
+      const channelLengthStart = patternStart + patternLength;
+      const channelTail = sliceFrom(packed, channelLengthStart);
+      const secondSeparator = channelLengthStart + channelTail.indexOf(":");
+      const channelLength = toInt(sliceRange(packed, channelLengthStart, secondSeparator));
+      const channelStart = secondSeparator + 1;
+      const pattern = sliceRange(packed, patternStart, channelLengthStart);
+      const channel = sliceRange(packed, channelStart, channelStart + channelLength);
+      const message = sliceFrom(packed, channelStart + channelLength);
+      listener(pattern, channel, message);
+      return undefined;
+    });
+    return undefined;
+  }
+
   // --- connection lifecycle --------------------------------------------------
 
   async connect(): Promise<undefined> {
     if (this.state !== "closed") {
       throw new Error("redis: connect() was already called (state: " + this.state + ")");
     }
+    if (this.concurrency < 0 || this.concurrency > 255 || this.concurrency !== Math.floor(this.concurrency)) {
+      throw new Error("redis: concurrency must be a whole number from 0 to 255");
+    }
+    if (this.concurrency === 0) {
+      this.concurrency = 1;
+    }
     this.state = "connecting";
+
+    if (this.concurrency > 1) {
+      return await this.connectPool();
+    }
 
     const parts = Promise.withResolvers<undefined>();
     let settled = false;
@@ -148,6 +200,16 @@ export class RedisClient {
   }
 
   async disconnect(): Promise<undefined> {
+    if (this.poolWorkers.length > 0) {
+      for (const worker of this.poolWorkers) {
+        await worker.disconnect();
+      }
+      this.poolWorkers = [];
+      this.state = "end";
+      this.rejectOffline(new Error("redis: disconnect() called"));
+      this.bus.emit("end");
+      return undefined;
+    }
     this.forceClose(new Error("redis: disconnect() called"));
     return undefined;
   }
@@ -155,6 +217,17 @@ export class RedisClient {
   async quit(): Promise<string> {
     if (this.state !== "ready") {
       this.forceClose(new Error("redis: client not connected"));
+      return "OK";
+    }
+    if (this.poolWorkers.length > 0) {
+      for (const worker of this.poolWorkers) {
+        if (worker.state === "ready") {
+          await worker.sendCommand(["QUIT"]);
+        }
+      }
+      this.poolWorkers = [];
+      this.state = "end";
+      this.bus.emit("end");
       return "OK";
     }
     const reply = await this.sendCommand(["QUIT"]);
@@ -175,8 +248,12 @@ export class RedisClient {
     );
 
     if (this.state === "ready") {
-      this.writeRaw(args);
-      this.pending.push(cmd);
+      if (this.poolWorkers.length > 0) {
+        this.dispatchPoolCommand(cmd);
+      } else {
+        this.writeRaw(args);
+        this.pending.push(cmd);
+      }
     } else if (this.state === "connecting") {
       this.offline.push(cmd);
     } else {
@@ -193,6 +270,48 @@ export class RedisClient {
 
   async echo(message: string): Promise<string> {
     return asString(await this.sendCommand(["ECHO", message]));
+  }
+
+  async publish(channel: string, message: string): Promise<number> {
+    return asNumber(await this.sendCommand(["PUBLISH", channel, message]));
+  }
+
+  async subscribe(channel: string): Promise<undefined> {
+    if (this.state !== "ready") {
+      throw new Error("redis: connect() before subscribing");
+    }
+    if (this.concurrency > 1) {
+      throw new Error("redis: use a separate single-connection client for Pub/Sub");
+    }
+    this.pubsubMode = true;
+    await this.sendCommand(["SUBSCRIBE", channel]);
+    return undefined;
+  }
+
+  async unsubscribe(channel: string): Promise<undefined> {
+    if (this.state === "ready" && this.pubsubMode) {
+      await this.sendCommand(["UNSUBSCRIBE", channel]);
+    }
+    return undefined;
+  }
+
+  async psubscribe(pattern: string): Promise<undefined> {
+    if (this.state !== "ready") {
+      throw new Error("redis: connect() before subscribing");
+    }
+    if (this.concurrency > 1) {
+      throw new Error("redis: use a separate single-connection client for Pub/Sub");
+    }
+    this.pubsubMode = true;
+    await this.sendCommand(["PSUBSCRIBE", pattern]);
+    return undefined;
+  }
+
+  async punsubscribe(pattern: string): Promise<undefined> {
+    if (this.state === "ready" && this.pubsubMode) {
+      await this.sendCommand(["PUNSUBSCRIBE", pattern]);
+    }
+    return undefined;
   }
 
   async set(key: string, value: string, options: SetOptions): Promise<string | null> {
@@ -490,8 +609,91 @@ export class RedisClient {
     while (true) {
       const cmd = this.offline.pop();
       if (cmd.real !== false) {
-        this.writeRaw(cmd.args);
-        this.pending.push(cmd);
+        if (this.poolWorkers.length > 0) {
+          this.dispatchPoolCommand(cmd);
+        } else {
+          this.writeRaw(cmd.args);
+          this.pending.push(cmd);
+        }
+      } else {
+        break;
+      }
+    }
+    return undefined;
+  }
+
+  private async connectPool(): Promise<undefined> {
+    this.bus.emit("connect");
+    let failed = false;
+    let failureMessage = "redis: connection pool setup failed";
+    try {
+      for (let i = 0; i < this.concurrency; i = i + 1) {
+        const options = new CreateClientOptions();
+        options.url = "redis://127.0.0.1:6379";
+        options.host = this.host;
+        options.port = this.port;
+        options.username = flatString(this.username, "");
+        options.password = flatString(this.password, "");
+        options.database = flatNumber(this.database, -1);
+        options.connectTimeout = this.connectTimeout;
+        options.concurrency = 1;
+        const worker = new RedisClient(options);
+        this.poolWorkers.push(worker);
+        await worker.connect();
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error("redis: connection pool setup failed");
+      failed = true;
+      failureMessage = error.message;
+    }
+    if (failed) {
+      const error = new Error(failureMessage);
+      for (const worker of this.poolWorkers) {
+        await worker.disconnect();
+      }
+      this.poolWorkers = [];
+      this.state = "end";
+      this.rejectOffline(error);
+      this.bus.emit("error", error.message);
+      this.bus.emit("end");
+      throw error;
+    }
+    this.state = "ready";
+    this.flushOffline();
+    this.bus.emit("ready");
+    return undefined;
+  }
+
+  private dispatchPoolCommand(cmd: PendingCommand): undefined {
+    const count = this.poolWorkers.length;
+    for (let attempt = 0; attempt < count; attempt = attempt + 1) {
+      const index = this.poolCursor;
+      this.poolCursor = (this.poolCursor + 1) % count;
+      const worker = this.poolWorkers[index];
+      if (worker.state === "ready") {
+        worker.acceptCommand(cmd);
+        return undefined;
+      }
+    }
+    cmd.reject(new Error("redis: no ready connections in pool"));
+    return undefined;
+  }
+
+  private acceptCommand(cmd: PendingCommand): undefined {
+    if (this.state !== "ready") {
+      cmd.reject(new Error("redis: pooled connection is not ready"));
+      return undefined;
+    }
+    this.writeRaw(cmd.args);
+    this.pending.push(cmd);
+    return undefined;
+  }
+
+  private rejectOffline(error: Error): undefined {
+    while (true) {
+      const cmd = this.offline.pop();
+      if (cmd.real !== false) {
+        cmd.reject(error);
       } else {
         break;
       }
@@ -507,6 +709,10 @@ export class RedisClient {
         const frame = parseFrame(this.buffer, 0, 0);
         if (frame.next !== -1) {
           this.buffer = sliceFrom(this.buffer, frame.next);
+
+          if (this.pubsubMode && this.dispatchPubsubFrame(frame)) {
+            continue;
+          }
 
           const cmd = this.pending.pop();
           if (cmd.real !== false) {
@@ -528,6 +734,25 @@ export class RedisClient {
       }
     }
     return undefined;
+  }
+
+  private dispatchPubsubFrame(frame: Frame): boolean {
+    if (frame.kind !== KIND_ARRAY || frame.kids.length < 1) return false;
+    const kind = frame.kids[0].text;
+    if (kind === "message" && frame.kids.length >= 3) {
+      const channel = frame.kids[1].text;
+      const message = frame.kids[2].text;
+      this.bus.emit("message", String(channel.length) + ":" + channel + message);
+      return true;
+    }
+    if (kind === "pmessage" && frame.kids.length >= 4) {
+      const pattern = frame.kids[1].text;
+      const channel = frame.kids[2].text;
+      const message = frame.kids[3].text;
+      this.bus.emit("pmessage", String(pattern.length) + ":" + pattern + String(channel.length) + ":" + channel + message);
+      return true;
+    }
+    return false;
   }
 
   private onSocketClose(): undefined {

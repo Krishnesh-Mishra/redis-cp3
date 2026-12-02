@@ -3,25 +3,22 @@
 //   python test_suite.py
 //
 // Notes:
-//  - one translation unit, intentionally: CP3 v0.2.6 cannot emit explicit
-//    instantiations of consumer functions annotated with the pak's RedisClient
-//    class (their template definitions do not leave the package), so separate
-//    tests/cases/*.cp3 modules cannot link today.
-//  - console.log on (string|null)[] crashes codegen (no arrayElementText for
-//    optional<string>); mget/hmget results are printed element-wise.
+//  - one translation unit keeps the end-to-end checks straightforward.
+//  - nullable array results are checked element-wise for clear output.
 
 import console from "std/console";
 import process from "std/process";
 import { createClient, SetOptions } from "redis";
 
 async function main(): Promise<undefined> {
-  const redis = createClient("redis://127.0.0.1:16379");
+  const redis = createClient("redis://127.0.0.1:16379", { concurrency: 0 });
   await redis.connect();
 
   console.log("CASE flushdb-pre:", await redis.flushdb());
 
   // ---- connection / ping / echo
   console.log("CASE ping:", await redis.ping("hello"));
+  console.log("CASE pool-zero-default:", await redis.ping("zero pool"));
   console.log("CASE echo:", await redis.echo("roundtrip"));
 
   // ---- strings
@@ -120,9 +117,51 @@ async function main(): Promise<undefined> {
   console.log("CASE select-db0:", await redis.select(0));
   await redis.sendCommand(["SET", "cp3:sc:marker", "marker-1"]);
   console.log("CASE sendCommand-side-effect:", await redis.get("cp3:sc:marker"));
+
+  // ---- Pub/Sub events on a dedicated subscriber connection
+  const pubsubMessage = Promise.withResolvers<string>();
+  const subscriber = createClient("redis://127.0.0.1:16379");
+  await subscriber.connect();
+  subscriber.onMessage((channel: string, message: string): undefined => {
+    pubsubMessage.resolve(message);
+    return undefined;
+  });
+  await subscriber.subscribe("cp3:pubsub:channel");
+  await redis.publish("cp3:pubsub:channel", "hello pubsub");
+  console.log("CASE pubsub-message:", await pubsubMessage.promise);
+  await subscriber.unsubscribe("cp3:pubsub:channel");
+  const patternMessage = Promise.withResolvers<string>();
+  subscriber.onPatternMessage((pattern: string, channel: string, message: string): undefined => {
+    patternMessage.resolve(pattern + "|" + channel + "|" + message);
+    return undefined;
+  });
+  await subscriber.psubscribe("cp3:pubsub:*");
+  await redis.publish("cp3:pubsub:pattern", "hello pattern");
+  console.log("CASE pubsub-pattern:", await patternMessage.promise);
+  await subscriber.punsubscribe("cp3:pubsub:*");
+  await subscriber.disconnect();
+
+  // ---- optional connection pool / multiple independent sockets
+  const pooled = createClient("redis://127.0.0.1:16379", { concurrency: 3 });
+  const pooledConnect = pooled.connect();
+  const pooledOfflineEcho = pooled.echo("pool-offline");
+  await pooledConnect;
+  console.log("CASE pool-offline-queue:", await pooledOfflineEcho);
+  const poolEcho1 = pooled.echo("pool-one");
+  const poolEcho2 = pooled.echo("pool-two");
+  const poolEcho3 = pooled.echo("pool-three");
+  const poolEcho4 = pooled.echo("pool-four");
+  const poolEcho5 = pooled.echo("pool-five");
+  console.log("CASE pool-echo-1:", await poolEcho1);
+  console.log("CASE pool-echo-2:", await poolEcho2);
+  console.log("CASE pool-echo-3:", await poolEcho3);
+  console.log("CASE pool-echo-4:", await poolEcho4);
+  console.log("CASE pool-echo-5:", await poolEcho5);
+  console.log("CASE pool-quit:", await pooled.quit());
+  console.log("CASE main-ping-after-pool:", await redis.ping("still alive"));
+
   console.log("CASE flushdb:", await redis.flushdb());
   console.log("CASE flushall:", await redis.flushall());
-
   await redis.quit();
   console.log("CASE quit:", "ok");
   console.log("ALL CASES DONE");

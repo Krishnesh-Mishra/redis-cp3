@@ -16,6 +16,13 @@ export class CreateClientOptions {
   database: number = -1;
   /** TCP connect timeout in milliseconds. Default: 10000 */
   connectTimeout: number = 10000;
+  /** Number of TCP connections in the pool. Must be 0..255; zero uses one. */
+  concurrency: number = 1;
+}
+
+/** Pool settings accepted as createClient(url, { concurrency: 8 }). */
+export interface ClientPoolOptions {
+  concurrency: number;
 }
 
 export class SetOptions {

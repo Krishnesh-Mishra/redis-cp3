@@ -1,18 +1,16 @@
 ﻿// =============================================================================
 // redis-cp3 - node-redis-style Redis client for CP3
 //
-//   import { createClient, CreateClientOptions, SetOptions } from "redis-cp3";
-//   const options = new CreateClientOptions();
-//   options.url = "redis://127.0.0.1:6379";
-//   const redis = createClient();
+//   import { createClient, ClientPoolOptions, SetOptions } from "redis";
+//   const redis = createClient("redis://127.0.0.1:6379", { concurrency: 4 });
 //   await redis.connect();
-//   await redis.set("key", "value", options);
+//   await redis.set("key", "value", new SetOptions());
 //
 // Package layout (TypeScript-style folders):
 //
 //   src/main.cp3           entry: createClient factory + exports
 //   src/client.cp3         RedisClient: connect/auth/SELECT/commands/events
-//   src/types/options.cp3  CreateClientOptions, SetOptions
+//   src/types/options.cp3  CreateClientOptions, ClientPoolOptions, SetOptions
 //   src/lib/frame.cp3      RESP frame class, parser, encoder
 //   src/lib/reply.cp3      Frame -> friendly CP3 values
 //   src/que/fifo.cp3       pending-command queue (head-pointer FIFO + sentinel)
@@ -20,14 +18,15 @@
 //   src/utils/strings.cp3  slice helpers / parseInt guard / lineEnd
 //   src/utils/flatten.cp3  optional flatteners (optionals do not cross boundaries)
 //
-// Wire protocol: RESP2, one request outstanding per connection at a time, in
-// the order replies arrive (Redis processes commands in receipt order, so
-// replies line up 1:1 with the FIFO of pending commands). Commands issued
-// while `connect()` is in flight are held in an offline queue and flushed
-// (after AUTH/SELECT, if configured) once the handshake completes.
+// Wire protocol: RESP2. Each TCP connection has an independent FIFO of pending
+// replies. Optional pool connections distribute commands round-robin; commands
+// issued while `connect()` is in flight wait until all connections complete
+// AUTH/SELECT and are ready.
 //
-// Transport: raw TCP via `std/network` (CP3 v0.2.5), IPv4 only, no TLS, no
-// RESP3, no pub/sub (an out-of-band message would de-synchronize the FIFO).
+// Transport: raw TCP via `std/network`, IPv4 only. Pub/Sub mode routes message
+// frames separately from command replies; applications should dedicate one
+// client instance to subscriptions. The installed CP3 TLS backend fails closed,
+// so this client currently uses plain TCP only. RESP3 is not supported.
 //
 // Replies are transported internally as `Frame` trees (RESP frames:
 // kind/text/num/kids) because CP3 values that cross function boundaries need
@@ -41,23 +40,24 @@
 // export names for the transitive annotation pass. Do not remove this line — it
 // is what makes `Fifo` visible to `client.cp3`'s field annotations.
 import { Fifo } from "./que/fifo.cp3";
-import { CreateClientOptions, SetOptions } from "./types/options.cp3";
+import { CreateClientOptions, ClientPoolOptions, SetOptions } from "./types/options.cp3";
 import { Frame } from "./lib/frame.cp3";
 import { RedisClient } from "./client.cp3";
 import { flatString, flatNumber } from "./utils/flatten.cp3";
 
-/** node-redis-style entrypoint. Pass nothing for defaults, or any positional
- *  args you care about (url, host, port, username, password, database). */
-function createClient(url?: string, host?: string, port?: number, username?: string, password?: string, database?: number, connectTimeout?: number): RedisClient {
+/** node-redis-style entrypoint with optional connection-pool settings. */
+function createClient(url?: string, poolOptions?: ClientPoolOptions): RedisClient {
   const options = new CreateClientOptions();
   options.url = flatString(url, "redis://127.0.0.1:6379");
-  options.host = flatString(host, "");
-  options.port = flatNumber(port, 6379);
-  options.username = flatString(username, "");
-  options.password = flatString(password, "");
-  options.database = flatNumber(database, -1);
-  options.connectTimeout = flatNumber(connectTimeout, 10000);
+  if (poolOptions !== undefined) {
+    options.concurrency = flatNumber(poolOptions.concurrency, 1);
+  }
   return new RedisClient(options);
 }
 
-export { createClient, RedisClient, Frame, CreateClientOptions, SetOptions };
+/** Advanced configuration for explicit host, port, auth, database and timeout overrides. */
+function createClientWithOptions(options: CreateClientOptions): RedisClient {
+  return new RedisClient(options);
+}
+
+export { createClient, createClientWithOptions, RedisClient, Frame, CreateClientOptions, ClientPoolOptions, SetOptions };

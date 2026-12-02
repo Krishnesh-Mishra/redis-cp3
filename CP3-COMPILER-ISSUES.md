@@ -1,4 +1,6 @@
-# CP3 compiler issues found while implementing redis-cp3 (v0.2.1 -> v0.2.6)
+# Historical CP3 compiler issues found while implementing redis-cp3 (v0.2.1 -> v0.2.6)
+
+> **Historical snapshot:** This log records compiler behavior observed through CP3 v0.2.6, with the latest status below verified on 2026-11-18. It is retained as implementation history and is not the current compatibility or release status of redis-cp3. The issues described here have since been corrected; use the README for current usage and requirements.
 
 Environment: Windows 11 x64; `cp3c 0.2.1` (2026-11-10) at time of original filing, upgraded to `0.2.2`, `0.2.4`, `0.2.5`, `0.2.6`; Clang 23.1.4. Current, rerunnable repro lives in `tests/` (`python test_suite.py`); older scratch repros were removed.
 

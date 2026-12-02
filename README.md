@@ -1,102 +1,137 @@
 # redis-cp3
 
-A Redis client library written in CP3 — node-redis-style API (`createClient()`, `await redis.get/set/…`), RESP2 over raw TCP, TypeScript-flavored syntax.
+**Redis from CP3, with a familiar client API.** `redis-cp3` speaks RESP2 over TCP and provides typed helpers for everyday Redis commands, plus `sendCommand()` when you need a command outside the helper set.
 
-> **Status: pre-release / compiler-blocked.**
-> `cp3 build` (package build) works on CP3 v0.2.6 and produces a `.cp3pak` source package.
-> `cp3 install <pak>` itself installs. But consumer applications on **v0.2.6 cannot compile against this package today** — the consumer TU emits `namespace 'cp3_mod_index'` for imported pak class-types instead of the package namespace (`no member named 'RedisClient' / 'SetOptions' in namespace 'cp3_mod_index'`). That's a v0.2.6 codegen bug, reproduced deterministically via `python test_suite.py`. Nothing about this repo can override it.
->
-> Track: `CP3-COMPILER-ISSUES.md` ("Status after v0.2.6") and this file, until a fix lands in CP3.
+## Get started
 
-## What this is
+### Requirements
 
-- RESP2 client, one request in flight at a time, FIFO reply dispatch
-- `std/network` raw TCP transport, IPv4 only
-- `Frame`-tree replies internally; typed commands unwrap them for you (`get`, `mget`, `hgetall`, …)
-- `sendCommand(args: string[])` escape hatch returning raw `Promise<Frame>`
-- Offline queue while `connect()` is in flight (after AUTH/SELECT if configured)
-- Requires **CP3 ≥ v0.2.6** (pak format v2 — older paks are not installable)
+- CP3 **v0.2.6 or newer**
+- A Redis-compatible server reachable over IPv4 TCP
 
-## Repository layout
+### Install
 
-```
-src/
-  main.cp3           entry — createClient factory + package exports
-  client.cp3         RedisClient (connect/AUTH/SELECT lifecycle, events, commands)
-  types/options.cp3  CreateClientOptions, SetOptions
-  lib/frame.cp3      Frame class tree, RESP parser/encoder
-  lib/reply.cp3      Frame -> CP3 values (get/hmget/… unwraps)
-  que/fifo.cp3       pending-command FIFO (head pointer + sentinel)
-  connection/url.cp3 redis:// URL normalization
-  utils/*.cp3        small shared helpers
-tests/
-  index.cp3          full API smoke suite (imports the installed pak)
-test_suite.py        build → install pak → Docker redis:7-alpine → run → assert
-CP3-COMPILER-ISSUES.md  running log of compiler issues found while building this
+Download `redis.cp3pak` from the [v0.1.0 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.1.0), then install it with CP3:
+
+```sh
+cp3 install redis.cp3pak
 ```
 
-## Intended usage (works once the v0.2.6 consumer-namespace bug is fixed)
+To build the package from a checkout, run `cp3 build`. The package is written to `.cp3/out/redis.cp3pak`.
+
+### Connect and run commands
 
 ```ts
 import { createClient, SetOptions } from "redis";
 
 const redis = createClient("redis://127.0.0.1:6379");
-
 await redis.connect();
 
-await redis.set("user:1", "mira", new SetOptions());
+await redis.set("user:1", "Mira", new SetOptions());
 const name = await redis.get("user:1");
+console.log(name);
 
 await redis.quit();
 ```
 
-Options passed positionally to `createClient` follow the URL:
+`createClient()` defaults to `redis://127.0.0.1:6379`. URLs can include credentials, a port, and a database number:
 
 ```ts
 const redis = createClient("redis://default:password@db.example.com:6380/2");
-// url, host?, port?, username?, password?, database?, connectTimeout?
 ```
 
-Set flags for `set`:
+For explicit connection settings, create `CreateClientOptions` and pass it to `createClientWithOptions()`:
 
 ```ts
-const options = new SetOptions();
-options.EX = 60;      // expire after N seconds
-options.NX = true;    // only set if absent
-await redis.set("lock", "1", options);
+import { CreateClientOptions, createClientWithOptions } from "redis";
+
+const options = new CreateClientOptions();
+options.url = "redis://db.example.com:6380/2";
+options.password = "secret";
+options.connectTimeout = 5000;
+const redis = createClientWithOptions(options);
 ```
-> Note: member-property writes on pak-class instances inside *consumer TUs* are currently rejected by CP3 (`no C++ write form`), so flagged-SET in consumer TU goes through `redis.sendCommand(["SET", key, value, "EX", "60"])` until the consumer-member fix lands. See `CP3-COMPILER-ISSUES.md`.
 
-## API surface
+## Optional connection pool
 
-Strings: `set`, `get`, `getset`, `getdel`, `mget`, `append`, `strlen`, `incr`, `decr`, `incrby`, `decrby`  
-Keys: `del`, `unlink`, `exists`, `type`, `rename`, `expire`, `pexpire`, `persist`, `ttl`, `pttl`, `keys`, `randomkey`  
-Hashes: `hset`, `hget`, `hmget`, `hgetall` (returns `Map<string, string>`), `hdel`, `hexists`, `hlen`, `hkeys`, `hvals`, `hincrby`  
-Lists: `lpush`, `rpush`, `lpop`, `rpop`, `llen`, `lindex`, `lset`, `lrem`, `ltrim`, `lrange`  
-Sets: `sadd`, `srem`, `smembers`, `sismember`, `scard`, `spop`  
-Server: `ping`, `echo`, `select`, `dbsize`, `flushdb`, `flushall`  
-Raw: `sendCommand(["COMMAND", "arg"])`, `Promise<Frame>`  
-Connection: `connect()`, `disconnect()`, `quit()`, events `connect`/`ready`/`error`/`end`
+Most applications can use the default single connection. If you have a workload that sends many independent commands concurrently, you can ask the client to use several TCP connections:
 
-## Running the suite
+```ts
+const redis = createClient("redis://127.0.0.1:6379", { concurrency: 8 });
+await redis.connect();
+```
 
-Requires Docker. One shot:
+The pool distributes commands across its connections in round-robin order. `concurrency` defaults to `1` and accepts a whole number from `0` to `255`; `0` uses one connection for now. A pool may help with some workloads on multithreaded Redis-compatible servers, such as Dragonfly or Valkey, but the benefit depends on the server, its configuration, and the workload. It does not guarantee faster commands.
+
+Each connection keeps replies matched to its own commands. Across different connections, commands can be processed in a different order than they were issued. Use `await` when one operation must finish before the next begins.
+
+## SET options
+
+Pass a `SetOptions` instance as the third argument to `set()`:
+
+```ts
+const setOptions = new SetOptions();
+setOptions.EX = 60;      // expire after 60 seconds
+setOptions.NX = true;    // only set if the key does not exist
+const result = await redis.set("lock", "1", setOptions);
+```
+
+Supported flags are `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`, `XX`, and `GET`. A conditional SET that does not apply returns `null`.
+
+## Available commands
+
+| Area | Commands |
+| --- | --- |
+| Strings | `set`, `get`, `getset`, `getdel`, `mget`, `append`, `strlen`, `incr`, `decr`, `incrby`, `decrby` |
+| Keys | `del`, `unlink`, `exists`, `type`, `rename`, `expire`, `pexpire`, `persist`, `ttl`, `pttl`, `keys`, `randomkey` |
+| Hashes | `hset`, `hget`, `hmget`, `hgetall`, `hdel`, `hexists`, `hlen`, `hkeys`, `hvals`, `hincrby` |
+| Lists | `lpush`, `rpush`, `lpop`, `rpop`, `llen`, `lindex`, `lset`, `lrem`, `ltrim`, `lrange` |
+| Sets | `sadd`, `srem`, `smembers`, `sismember`, `scard`, `spop` |
+| Server | `ping`, `echo`, `publish`, `select`, `dbsize`, `flushdb`, `flushall` |
+| Connection | `connect`, `disconnect`, `quit`, `on`, `once`, `off` |
+| Pub/Sub | `subscribe`, `unsubscribe`, `psubscribe`, `punsubscribe`, `onMessage`, `onPatternMessage` |
+
+`hgetall()` returns a `Map<string, string>`. `sendCommand(["COMMAND", "arg"])` sends a raw command and returns a `Promise<Frame>`.
+
+## Connection behavior
+
+The client supports `redis://[username[:password]@]host[:port][/database]`. It authenticates and selects the requested database when connecting. The default TCP connection timeout is 10 seconds. Commands submitted while `connect()` is in progress wait until the connection is ready.
+
+## Pub/Sub
+
+Use a dedicated client for subscriptions so its Pub/Sub connection stays separate from your normal command client. Register a callback, subscribe, and publish:
+
+```ts
+const subscriber = createClient("redis://127.0.0.1:6379");
+await subscriber.connect();
+subscriber.onMessage((channel: string, message: string): undefined => {
+  console.log(channel, message);
+  return undefined;
+});
+
+await subscriber.subscribe("news");
+await redis.publish("news", "hello");
+await subscriber.unsubscribe("news");
+await subscriber.quit();
+```
+
+Pattern subscriptions use `psubscribe()` and `onPatternMessage((pattern, channel, message) => ...)`; remove them with `punsubscribe()`. Call `connect()` before subscribing. Keep the subscription client at the default concurrency of one; Pub/Sub is not available on a pooled client.
+
+## Compatibility notes
+
+- RESP2 is supported. RESP3 is not implemented. TLS (`rediss://`) is unavailable in the current CP3 runtime build: its TLS client API uses a fail-closed backend.
+- TCP connections use IPv4.
+- Values are handled as UTF-8 text; binary-safe values are not supported.
+- `KEYS`, `FLUSHDB`, and `FLUSHALL` have their usual Redis operational effects.
+
+## Run the end-to-end suite
+
+The suite requires Python, Docker, and CP3. It builds and installs the package, starts a temporary `redis:7-alpine` container on port `16379`, runs the client checks, and removes the container when finished:
 
 ```sh
 python test_suite.py
 ```
 
-Builds, installs the pak, starts a throwaway `redis:7-alpine` container on `127.0.0.1:16379`, runs `tests/index.cp3` against it, prints and verifies `CASE …` output, and always tears the container down.
-
-## Limitations of the library itself
-
-- RESP2 only, no RESP3, no TLS (`rediss://`), no pub/sub, IPv4 only
-- One command in flight at a time (no pipelining yet)
-- Values are UTF-8 bytes, same as CP3 strings — do not push binary through it
-- Consumer TUs currently cannot: write member properties of the imported option classes, index package-returned ambient arrays, or annotate consumer functions with the pak's `RedisClient` (template definitions don't cross the pak). See issues doc.
-- Requires **CP3 ≥ v0.2.6** (pak format v2 breaks v0.2.5 and earlier)
-- Internal folder layout exists; multi-module packages are installable since v0.2.6, but the consumer-link for pak class types is not yet fixed.
-
 ## License
 
-Apache-2.0. See `LICENSE`.
+Apache-2.0; see [LICENSE](LICENSE).
