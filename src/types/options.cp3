@@ -7,39 +7,39 @@ export class CreateClientOptions {
   /** Explicit host; overrides any host part of `url`. Empty string = use URL host. */
   host: string = "";
   /** Explicit port; overrides any port part of `url`. Zero = use URL port (or 6379). */
-  port: number = 0;
+  port: i32 = 0;
   /** Redis 6+ ACL username. Empty string = no AUTH or AUTH password only. */
   username: string = "";
   /** Password (used with `username` as Redis 6 ACL auth, alone as AUTH password). */
   password: string = "";
   /** Database index to SELECT after connecting. Negative = do not SELECT. */
-  database: number = -1;
+  database: i32 = -1;
   /** TCP connect timeout in milliseconds. Default: 10000 */
-  connectTimeout: number = 10000;
+  connectTimeout: i32 = 10000;
   /** Number of TCP connections in the pool. Must be 0..255; zero uses one. */
-  concurrency: number = 1;
+  concurrency: i32 = 1;
 }
 
 /** Pool settings accepted as createClient(url, { concurrency: 8 }). */
 export interface ClientPoolOptions {
-  concurrency: number;
+  concurrency: i32;
 }
 
 export class SetOptions {
   /** Expire after this many seconds. Zero = flag not set. */
-  EX: number = 0;
+  EX: i64 = 0;
   /** Expire after this many milliseconds. Zero = flag not set. */
-  PX: number = 0;
+  PX: i64 = 0;
   /** Expire at this absolute Unix time in seconds. Zero = flag not set. */
-  EXAT: number = 0;
+  EXAT: i64 = 0;
   /** Expire at this absolute Unix time in milliseconds. Zero = flag not set. */
-  PXAT: number = 0;
+  PXAT: i64 = 0;
   /** Keep the existing TTL instead of dropping it. */
-  KEEPTTL: boolean = false;
+  KEEPTTL: bool = false;
   /** Only set if the key does not exist. */
-  NX: boolean = false;
+  NX: bool = false;
   /** Only set if the key already exists. */
-  XX: boolean = false;
+  XX: bool = false;
   /** Return the old value instead of "OK". */
-  GET: boolean = false;
+  GET: bool = false;
 }

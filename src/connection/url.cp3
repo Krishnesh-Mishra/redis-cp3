@@ -5,12 +5,12 @@ import { sliceRange, sliceFrom, toInt } from "../utils/strings.cp3";
 
 export class NormalizedUrl {
   host!: string;
-  port!: number;
+  port!: i32;
   username: string | undefined = undefined;
   password: string | undefined = undefined;
-  database: number | undefined = undefined;
+  database: i32 | undefined = undefined;
 
-  constructor(host: string, port: number, username: string | undefined, password: string | undefined, database: number | undefined) {
+  constructor(host: string, port: i32, username: string | undefined, password: string | undefined, database: i32 | undefined) {
     this.host = host;
     this.port = port;
     this.username = username;
@@ -31,11 +31,11 @@ export function parseRedisUrl(raw: string): NormalizedUrl {
 
   const parsed = new URL(url);
   const host = parsed.hostname.length > 0 ? parsed.hostname : "127.0.0.1";
-  const port = parsed.port.length > 0 ? toInt(parsed.port) : 6379;
+  const port = parsed.port.length > 0 ? parseTo<i32>(toInt(parsed.port)) : 6379;
   const username = parsed.username.length > 0 ? parsed.username : undefined;
   const password = parsed.password.length > 0 ? parsed.password : undefined;
 
-  let database: number | undefined = undefined;
+  let database: i32 | undefined = undefined;
   const path = parsed.pathname;
   if (path.length > 1) {
     const digits = sliceFrom(path, 1);
@@ -44,7 +44,7 @@ export function parseRedisUrl(raw: string): NormalizedUrl {
         throw new Error("redis: invalid database index in url path '" + path + "'");
       }
     }
-    database = toInt(digits);
+    database = parseTo<i32>(toInt(digits));
   }
 
   return new NormalizedUrl(host, port, username, password, database);

@@ -15,7 +15,7 @@
 //   src/lib/reply.cp3      Frame -> friendly CP3 values
 //   src/que/fifo.cp3       pending-command queue (head-pointer FIFO + sentinel)
 //   src/connection/url.cp3 redis:// URL normalization
-//   src/utils/strings.cp3  slice helpers / parseInt guard / lineEnd
+//   src/utils/strings.cp3  slice helpers / parseTo guard / lineEnd
 //   src/utils/flatten.cp3  optional flatteners (optionals do not cross boundaries)
 //
 // Wire protocol: RESP2. Each TCP connection has an independent FIFO of pending
@@ -43,14 +43,14 @@ import { Fifo } from "./que/fifo.cp3";
 import { CreateClientOptions, ClientPoolOptions, SetOptions } from "./types/options.cp3";
 import { Frame } from "./lib/frame.cp3";
 import { RedisClient } from "./client.cp3";
-import { flatString, flatNumber } from "./utils/flatten.cp3";
+import { flatString, flatInt } from "./utils/flatten.cp3";
 
 /** node-redis-style entrypoint with optional connection-pool settings. */
 function createClient(url?: string, poolOptions?: ClientPoolOptions): RedisClient {
   const options = new CreateClientOptions();
   options.url = flatString(url, "redis://127.0.0.1:6379");
   if (poolOptions !== undefined) {
-    options.concurrency = flatNumber(poolOptions.concurrency, 1);
+    options.concurrency = flatInt(poolOptions.concurrency, 1);
   }
   return new RedisClient(options);
 }

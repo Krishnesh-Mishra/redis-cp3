@@ -6,12 +6,12 @@ export function flatString(s: string | undefined, fallback: string): string {
   return t ?? fallback;
 }
 
-export function flatNumber(n: number | undefined, fallback: number): number {
-  const t: number | undefined = n;
+export function flatInt(n: i32 | undefined, fallback: i32): i32 {
+  const t: i32 | undefined = n;
   return t ?? fallback;
 }
 
-export function flatBool(b: boolean | undefined, fallback: boolean): boolean {
-  const t: boolean | undefined = b;
+export function flatBool(b: bool | undefined, fallback: bool): bool {
+  const t: bool | undefined = b;
   return t ?? fallback;
 }

@@ -1,10 +1,9 @@
 ﻿{
   "name": "redis",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "package",
   "description": "CP3 Redis client (node-redis-style). RESP2 over raw TCP. Install via GitHub release / cp3 install.",
   "main": "src/main.cp3",
-  "typeSystem": "typescript",
   "scripts": {
     "build": "cp3 build",
     "check": "cp3 check src/main.cp3",

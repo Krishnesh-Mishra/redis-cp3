@@ -6,12 +6,12 @@
 
 ### Requirements
 
-- CP3 **v0.2.6 or newer**
+- CP3 **v0.4.0 or newer** (native types; format-3 packages)
 - A Redis-compatible server reachable over IPv4 TCP
 
 ### Install
 
-Download `redis.cp3pak` from the [v0.1.0 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.1.0), then install it with CP3:
+Download `redis.cp3pak` from the [v0.2.0 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.2.0), then install it with CP3:
 
 ```sh
 cp3 install redis.cp3pak
@@ -91,7 +91,7 @@ Supported flags are `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`, `XX`, and `GET`
 | Connection | `connect`, `disconnect`, `quit`, `on`, `once`, `off` |
 | Pub/Sub | `subscribe`, `unsubscribe`, `psubscribe`, `punsubscribe`, `onMessage`, `onPatternMessage` |
 
-`hgetall()` returns a `Map<string, string>`. `sendCommand(["COMMAND", "arg"])` sends a raw command and returns a `Promise<Frame>`.
+`hgetall()` returns a `Map<string, string>`. `sendCommand(["COMMAND", "arg"])` sends a raw command and returns a `Promise<Frame>`. Redis integer replies and integer command arguments use `i64` (RESP integers are signed 64-bit, and millisecond timestamps exceed `i32`); ports, timeouts, database indexes, and `concurrency` use `i32`; flags use `bool`.
 
 ## Connection behavior
 

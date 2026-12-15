@@ -11,14 +11,14 @@ export const KIND_ARRAY = 4;   // *<n>\r\n...
 export const KIND_ERROR = 5;   // -ERR ...\r\n
 
 export class Frame {
-  kind!: number;
+  kind!: i32;
   text!: string;    // string payload, or the error message for KIND_ERROR
-  num!: number;     // integer payload for KIND_INT
-  flag!: boolean;   // payload for KIND_BOOL
+  num!: i64;        // integer payload for KIND_INT
+  flag!: bool;      // payload for KIND_BOOL
   kids!: Frame[];   // elements for KIND_ARRAY
-  next!: number;    // set by the parser: byte offset just past this frame
+  next!: isize;     // set by the parser: byte offset just past this frame
 
-  constructor(kind: number, text: string, num: number, flag: boolean, kids: Frame[], next: number) {
+  constructor(kind: i32, text: string, num: i64, flag: bool, kids: Frame[], next: isize) {
     this.kind = kind;
     this.text = text;
     this.num = num;
@@ -28,8 +28,8 @@ export class Frame {
   }
 }
 
-const MAX_BULK_BYTES = 512 * 1024 * 1024; // 512 MiB sanity cap
-const MAX_ARRAY_ITEMS = 16 * 1024 * 1024; // sanity cap
+const MAX_BULK_BYTES: isize = 536870912; // 512 MiB sanity cap
+const MAX_ARRAY_ITEMS: isize = 16777216; // sanity cap
 const MAX_FRAME_DEPTH = 128;
 
 function newKids(): Frame[] {
@@ -37,7 +37,7 @@ function newKids(): Frame[] {
   return kids;
 }
 
-function newFrame(kind: number, text: string, num: number, flag: boolean, next: number): Frame {
+function newFrame(kind: i32, text: string, num: i64, flag: bool, next: isize): Frame {
   return new Frame(kind, text, num, flag, newKids(), next);
 }
 
@@ -48,11 +48,12 @@ function noComplete(): Frame {
 
 // Parses one RESP frame starting at `offset`. Returns undefined when the
 // buffer does not yet hold a complete frame; throws on malformed input.
-export function parseFrame(buffer: string, offset: number, depth: number): Frame {
-  if (offset >= buffer.length) return noComplete();
+export function parseFrame(buffer: string, offset: isize, depth: i32): Frame {
+  const len: isize = parseTo<isize>(buffer.length);
+  if (offset < 0 || offset >= len) return noComplete();
   if (depth > MAX_FRAME_DEPTH) throw new Error("redis: RESP frame nesting too deep");
 
-  const marker = buffer.charAt(offset);
+  const marker = buffer.charAt(parseTo<usize>(offset));
 
   if (marker === "+" || marker === "-" || marker === ":") {
     const end = lineEnd(buffer, offset + 1);
@@ -68,13 +69,13 @@ export function parseFrame(buffer: string, offset: number, depth: number): Frame
     const end = lineEnd(buffer, offset + 1);
     if (end === -1) return noComplete();
     const header = sliceRange(buffer, offset + 1, end);
-    const length = toInt(header);
+    const length: isize = parseTo<isize>(toInt(header));
     if (length === -1) return new Frame(KIND_NIL, "", 0, false, newKids(), end + 2); // RESP2 nil bulk
     if (length > MAX_BULK_BYTES) throw new Error("redis: bulk string too large (" + header + ")");
     const dataStart = end + 2;
     const dataEnd = dataStart + length;
-    if (buffer.length < dataEnd + 2) return noComplete(); // wait for more bytes
-    if (buffer.charAt(dataEnd) !== "\r" || buffer.charAt(dataEnd + 1) !== "\n") {
+    if (len < dataEnd + 2) return noComplete(); // wait for more bytes
+    if (buffer.charAt(parseTo<usize>(dataEnd)) !== "\r" || buffer.charAt(parseTo<usize>(dataEnd + 1)) !== "\n") {
       throw new Error("redis: malformed RESP bulk string (missing CRLF terminator)");
     }
     return new Frame(KIND_STRING, sliceRange(buffer, dataStart, dataEnd), 0, false, newKids(), dataEnd + 2);
@@ -84,12 +85,12 @@ export function parseFrame(buffer: string, offset: number, depth: number): Frame
     const end = lineEnd(buffer, offset + 1);
     if (end === -1) return noComplete();
     const header = sliceRange(buffer, offset + 1, end);
-    const count = toInt(header);
+    const count: isize = parseTo<isize>(toInt(header));
     if (count === -1) return new Frame(KIND_NIL, "", 0, false, newKids(), end + 2); // RESP2 nil array
     if (count > MAX_ARRAY_ITEMS) throw new Error("redis: array header too large (" + header + ")");
     const kids = newKids();
     let pos = end + 2;
-    for (let i = 0; i < count; i = i + 1) {
+    for (let i: isize = 0; i < count; i = i + 1) {
       const frame = parseFrame(buffer, pos, depth + 1);
       if (frame.next === -1) return noComplete(); // incomplete
       kids.push(frame);

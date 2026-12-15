@@ -2,11 +2,10 @@
 
 import { PendingCommand, Fifo, newFifo, makePendingCommand } from "./que/fifo.cp3";
 import { Map } from "std/collections";
-import Math from "std/math";
 import { connectTcp } from "std/network";
 
 import { sliceFrom, sliceRange, toInt } from "./utils/strings.cp3";
-import { flatString, flatNumber } from "./utils/flatten.cp3";
+import { flatString, flatInt } from "./utils/flatten.cp3";
 import { CreateClientOptions, SetOptions } from "./types/options.cp3";
 import { Frame, KIND_STRING, KIND_ARRAY, KIND_ERROR, parseFrame, encodeCommand } from "./lib/frame.cp3";
 import { asNumber, asBoolean, asString, asStringOrNull, asStringArray, asNullableStringArray } from "./lib/reply.cp3";
@@ -30,16 +29,16 @@ export class RedisClient {
   state!: string;             // "closed" | "connecting" | "ready" | "end"
   buffer!: string;
   host!: string;
-  port!: number;
+  port!: i32;
   username: string | undefined = undefined;
   password: string | undefined = undefined;
-  database: number | undefined = undefined;
-  connectTimeout!: number;
+  database: i32 | undefined = undefined;
+  connectTimeout!: i32;
   lastSocketErrorMessage!: string;
-  concurrency!: number;
+  concurrency!: i32;
   poolWorkers!: RedisClient[];
-  poolCursor!: number;
-  pubsubMode!: boolean;
+  poolCursor!: usize;
+  pubsubMode!: bool;
 
   constructor(options: CreateClientOptions) {
     this.bus = new EventEmitter();
@@ -101,7 +100,7 @@ export class RedisClient {
   onMessage(listener: (channel: string, message: string) => undefined): undefined {
     this.bus.on("message", (packed: string): undefined => {
       const separator = packed.indexOf(":");
-      const channelLength = toInt(sliceRange(packed, 0, separator));
+      const channelLength: isize = parseTo<isize>(toInt(sliceRange(packed, 0, separator)));
       const channelStart = separator + 1;
       const channel = sliceRange(packed, channelStart, channelStart + channelLength);
       const message = sliceFrom(packed, channelStart + channelLength);
@@ -114,12 +113,12 @@ export class RedisClient {
   onPatternMessage(listener: (pattern: string, channel: string, message: string) => undefined): undefined {
     this.bus.on("pmessage", (packed: string): undefined => {
       const firstSeparator = packed.indexOf(":");
-      const patternLength = toInt(sliceRange(packed, 0, firstSeparator));
+      const patternLength: isize = parseTo<isize>(toInt(sliceRange(packed, 0, firstSeparator)));
       const patternStart = firstSeparator + 1;
       const channelLengthStart = patternStart + patternLength;
       const channelTail = sliceFrom(packed, channelLengthStart);
       const secondSeparator = channelLengthStart + channelTail.indexOf(":");
-      const channelLength = toInt(sliceRange(packed, channelLengthStart, secondSeparator));
+      const channelLength: isize = parseTo<isize>(toInt(sliceRange(packed, channelLengthStart, secondSeparator)));
       const channelStart = secondSeparator + 1;
       const pattern = sliceRange(packed, patternStart, channelLengthStart);
       const channel = sliceRange(packed, channelStart, channelStart + channelLength);
@@ -136,7 +135,7 @@ export class RedisClient {
     if (this.state !== "closed") {
       throw new Error("redis: connect() was already called (state: " + this.state + ")");
     }
-    if (this.concurrency < 0 || this.concurrency > 255 || this.concurrency !== Math.floor(this.concurrency)) {
+    if (this.concurrency < 0 || this.concurrency > 255) {
       throw new Error("redis: concurrency must be a whole number from 0 to 255");
     }
     if (this.concurrency === 0) {
@@ -179,7 +178,7 @@ export class RedisClient {
       return undefined;
     });
     sock.on("connect", (): undefined => {
-      this.onTcpConnect().then((ok: boolean): undefined => {
+      this.onTcpConnect().then((ok: bool): undefined => {
         if (settled) return undefined;
         settled = true;
         if (ok) {
@@ -272,7 +271,7 @@ export class RedisClient {
     return asString(await this.sendCommand(["ECHO", message]));
   }
 
-  async publish(channel: string, message: string): Promise<number> {
+  async publish(channel: string, message: string): Promise<i64> {
     return asNumber(await this.sendCommand(["PUBLISH", channel, message]));
   }
 
@@ -343,39 +342,39 @@ export class RedisClient {
     return asNullableStringArray(await this.sendCommand(["MGET", ...keys]));
   }
 
-  async append(key: string, value: string): Promise<number> {
+  async append(key: string, value: string): Promise<i64> {
     return asNumber(await this.sendCommand(["APPEND", key, value]));
   }
 
-  async strlen(key: string): Promise<number> {
+  async strlen(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["STRLEN", key]));
   }
 
-  async incr(key: string): Promise<number> {
+  async incr(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["INCR", key]));
   }
 
-  async decr(key: string): Promise<number> {
+  async decr(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["DECR", key]));
   }
 
-  async incrby(key: string, increment: number): Promise<number> {
+  async incrby(key: string, increment: i64): Promise<i64> {
     return asNumber(await this.sendCommand(["INCRBY", key, String(increment)]));
   }
 
-  async decrby(key: string, decrement: number): Promise<number> {
+  async decrby(key: string, decrement: i64): Promise<i64> {
     return asNumber(await this.sendCommand(["DECRBY", key, String(decrement)]));
   }
 
-  async exists(...keys: string[]): Promise<number> {
+  async exists(...keys: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["EXISTS", ...keys]));
   }
 
-  async unlink(...keys: string[]): Promise<number> {
+  async unlink(...keys: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["UNLINK", ...keys]));
   }
 
-  async del(...keys: string[]): Promise<number> {
+  async del(...keys: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["DEL", ...keys]));
   }
 
@@ -387,23 +386,23 @@ export class RedisClient {
     return asString(await this.sendCommand(["RENAME", key, newKey]));
   }
 
-  async expire(key: string, seconds: number): Promise<boolean> {
+  async expire(key: string, seconds: i64): Promise<bool> {
     return asBoolean(await this.sendCommand(["EXPIRE", key, String(seconds)]));
   }
 
-  async pexpire(key: string, milliseconds: number): Promise<boolean> {
+  async pexpire(key: string, milliseconds: i64): Promise<bool> {
     return asBoolean(await this.sendCommand(["PEXPIRE", key, String(milliseconds)]));
   }
 
-  async persist(key: string): Promise<boolean> {
+  async persist(key: string): Promise<bool> {
     return asBoolean(await this.sendCommand(["PERSIST", key]));
   }
 
-  async ttl(key: string): Promise<number> {
+  async ttl(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["TTL", key]));
   }
 
-  async pttl(key: string): Promise<number> {
+  async pttl(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["PTTL", key]));
   }
 
@@ -415,7 +414,7 @@ export class RedisClient {
     return asStringOrNull(await this.sendCommand(["RANDOMKEY"]));
   }
 
-  async dbsize(): Promise<number> {
+  async dbsize(): Promise<i64> {
     return asNumber(await this.sendCommand(["DBSIZE"]));
   }
 
@@ -427,17 +426,17 @@ export class RedisClient {
     return asString(await this.sendCommand(["FLUSHALL"]));
   }
 
-  async select(index: number): Promise<string> {
+  async select(index: i64): Promise<string> {
     return asString(await this.sendCommand(["SELECT", String(index)]));
   }
 
   // lists
 
-  async lpush(key: string, values: string[]): Promise<number> {
+  async lpush(key: string, values: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["LPUSH", key, ...values]));
   }
 
-  async rpush(key: string, values: string[]): Promise<number> {
+  async rpush(key: string, values: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["RPUSH", key, ...values]));
   }
 
@@ -449,33 +448,33 @@ export class RedisClient {
     return asStringOrNull(await this.sendCommand(["RPOP", key]));
   }
 
-  async llen(key: string): Promise<number> {
+  async llen(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["LLEN", key]));
   }
 
-  async lindex(key: string, index: number): Promise<string | null> {
+  async lindex(key: string, index: i64): Promise<string | null> {
     return asStringOrNull(await this.sendCommand(["LINDEX", key, String(index)]));
   }
 
-  async lset(key: string, index: number, value: string): Promise<string> {
+  async lset(key: string, index: i64, value: string): Promise<string> {
     return asString(await this.sendCommand(["LSET", key, String(index), value]));
   }
 
-  async lrem(key: string, count: number, value: string): Promise<number> {
+  async lrem(key: string, count: i64, value: string): Promise<i64> {
     return asNumber(await this.sendCommand(["LREM", key, String(count), value]));
   }
 
-  async ltrim(key: string, start: number, stop: number): Promise<string> {
+  async ltrim(key: string, start: i64, stop: i64): Promise<string> {
     return asString(await this.sendCommand(["LTRIM", key, String(start), String(stop)]));
   }
 
-  async lrange(key: string, start: number, stop: number): Promise<string[]> {
+  async lrange(key: string, start: i64, stop: i64): Promise<string[]> {
     return asStringArray(await this.sendCommand(["LRANGE", key, String(start), String(stop)]));
   }
 
   // hashes
 
-  async hset(key: string, field: string, value: string): Promise<number> {
+  async hset(key: string, field: string, value: string): Promise<i64> {
     return asNumber(await this.sendCommand(["HSET", key, field, value]));
   }
 
@@ -494,21 +493,21 @@ export class RedisClient {
     if (flat.length % 2 !== 0) {
       throw new Error("redis: HGETALL reply had an odd number of field/value elements");
     }
-    for (let i = 0; i < flat.length; i = i + 2) {
+    for (let i: usize = 0; i < flat.length; i = i + 2) {
       out.set(flat[i], flat[i + 1]);
     }
     return out;
   }
 
-  async hdel(key: string, ...fields: string[]): Promise<number> {
+  async hdel(key: string, ...fields: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["HDEL", key, ...fields]));
   }
 
-  async hexists(key: string, field: string): Promise<boolean> {
+  async hexists(key: string, field: string): Promise<bool> {
     return asBoolean(await this.sendCommand(["HEXISTS", key, field]));
   }
 
-  async hlen(key: string): Promise<number> {
+  async hlen(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["HLEN", key]));
   }
 
@@ -520,17 +519,17 @@ export class RedisClient {
     return asStringArray(await this.sendCommand(["HVALS", key]));
   }
 
-  async hincrby(key: string, field: string, increment: number): Promise<number> {
+  async hincrby(key: string, field: string, increment: i64): Promise<i64> {
     return asNumber(await this.sendCommand(["HINCRBY", key, field, String(increment)]));
   }
 
   // sets
 
-  async sadd(key: string, ...members: string[]): Promise<number> {
+  async sadd(key: string, ...members: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["SADD", key, ...members]));
   }
 
-  async srem(key: string, ...members: string[]): Promise<number> {
+  async srem(key: string, ...members: string[]): Promise<i64> {
     return asNumber(await this.sendCommand(["SREM", key, ...members]));
   }
 
@@ -538,11 +537,11 @@ export class RedisClient {
     return asStringArray(await this.sendCommand(["SMEMBERS", key]));
   }
 
-  async sismember(key: string, member: string): Promise<boolean> {
+  async sismember(key: string, member: string): Promise<bool> {
     return asBoolean(await this.sendCommand(["SISMEMBER", key, member]));
   }
 
-  async scard(key: string): Promise<number> {
+  async scard(key: string): Promise<i64> {
     return asNumber(await this.sendCommand(["SCARD", key]));
   }
 
@@ -560,8 +559,8 @@ export class RedisClient {
     return undefined;
   }
 
-  private onTcpConnect(): Promise<boolean> {
-    return (async (): Promise<boolean> => {
+  private onTcpConnect(): Promise<bool> {
+    return (async (): Promise<bool> => {
       this.bus.emit("connect");
       const user = this.username;
       const pass = this.password;
@@ -577,7 +576,7 @@ export class RedisClient {
           }
         }
         if (db !== undefined) {
-          const dbNumber = flatNumber(db, 0);
+          const dbNumber = flatInt(db, 0);
           await this.sendRaw(["SELECT", String(dbNumber)]);
         }
       } catch (err) {
@@ -627,14 +626,14 @@ export class RedisClient {
     let failed = false;
     let failureMessage = "redis: connection pool setup failed";
     try {
-      for (let i = 0; i < this.concurrency; i = i + 1) {
+      for (let i: i32 = 0; i < this.concurrency; i = i + 1) {
         const options = new CreateClientOptions();
         options.url = "redis://127.0.0.1:6379";
         options.host = this.host;
         options.port = this.port;
         options.username = flatString(this.username, "");
         options.password = flatString(this.password, "");
-        options.database = flatNumber(this.database, -1);
+        options.database = flatInt(this.database, -1);
         options.connectTimeout = this.connectTimeout;
         options.concurrency = 1;
         const worker = new RedisClient(options);
@@ -666,7 +665,7 @@ export class RedisClient {
 
   private dispatchPoolCommand(cmd: PendingCommand): undefined {
     const count = this.poolWorkers.length;
-    for (let attempt = 0; attempt < count; attempt = attempt + 1) {
+    for (let attempt: usize = 0; attempt < count; attempt = attempt + 1) {
       const index = this.poolCursor;
       this.poolCursor = (this.poolCursor + 1) % count;
       const worker = this.poolWorkers[index];
@@ -736,7 +735,7 @@ export class RedisClient {
     return undefined;
   }
 
-  private dispatchPubsubFrame(frame: Frame): boolean {
+  private dispatchPubsubFrame(frame: Frame): bool {
     if (frame.kind !== KIND_ARRAY || frame.kids.length < 1) return false;
     const kind = frame.kids[0].text;
     if (kind === "message" && frame.kids.length >= 3) {

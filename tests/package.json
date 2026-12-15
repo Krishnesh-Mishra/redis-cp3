@@ -3,7 +3,6 @@
   "version": "0.1.0",
   "type": "application",
   "main": "index.cp3",
-  "typeSystem": "typescript",
   "scripts": {
     "start": "cp3 run index.cp3"
   }

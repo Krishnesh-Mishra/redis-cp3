@@ -2,12 +2,12 @@
 
 import { Frame, KIND_NIL, KIND_INT, KIND_STRING, KIND_ARRAY } from "./frame.cp3";
 
-export function asNumber(frame: Frame): number {
+export function asNumber(frame: Frame): i64 {
   if (frame.kind !== KIND_INT) throw new Error("redis: expected an integer reply");
   return frame.num;
 }
 
-export function asBoolean(frame: Frame): boolean {
+export function asBoolean(frame: Frame): bool {
   return asNumber(frame) === 1;
 }
 
