@@ -34,6 +34,7 @@ export class RedisClient {
   password: string | undefined = undefined;
   database: i32 | undefined = undefined;
   connectTimeout!: i32;
+  connectSettled!: bool;
   lastSocketErrorMessage!: string;
   concurrency!: i32;
   poolWorkers!: RedisClient[];
@@ -76,6 +77,7 @@ export class RedisClient {
       this.database = options.database;
     }
     this.connectTimeout = options.connectTimeout;
+    this.connectSettled = false;
     this.concurrency = options.concurrency;
     this.lastSocketErrorMessage = '';
   }
@@ -148,10 +150,10 @@ export class RedisClient {
     }
 
     const parts = Promise.withResolvers<undefined>();
-    let settled = false;
+    this.connectSettled = false;
     const fail = (err: Error): undefined => {
-      if (settled) return undefined;
-      settled = true;
+      if (this.connectSettled) return undefined;
+      this.connectSettled = true;
       this.forceClose(err);
       parts.reject(err);
       return undefined;
@@ -163,25 +165,36 @@ export class RedisClient {
     this.sockClose = (): undefined => { try { sock.close(); } catch (err) { return undefined; } return undefined; };
 
     sock.on("error", (err): undefined => {
+      // Late socket events for a deliberately disconnected client (state
+      // "end", finalized by forceClose) must not (re)settle its connect
+      // promise. Settlement authority lives on the instance
+      // (state/connectSettled), not in a handler-local snapshot: on the
+      // cp3 0.4.0 runtime a disconnected subscriber's late close/error
+      // can be delivered while another client is connecting, and the
+      // old `state !== "ready"` check treated "end" as a pre-ready
+      // failure, spuriously rejecting the in-flight connect.
+      if (this.state === "end") return undefined;
       const message = `${err}`;
       this.lastSocketErrorMessage = message;
       this.bus.emit("error", message);
-      if (this.state !== "ready") fail(new Error(message));
+      if (this.state === "connecting") fail(new Error(message));
       return undefined;
     });
     sock.on("close", (): undefined => {
+      if (this.state === "end") return undefined;
+      const wasConnecting = this.state === "connecting";
       this.onSocketClose();
-      if (!settled && this.state !== "ready") {
-        settled = true;
+      if (wasConnecting && !this.connectSettled) {
+        this.connectSettled = true;
         parts.reject(new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: connection closed before ready"));
       }
       return undefined;
     });
     sock.on("connect", (): undefined => {
       this.onTcpConnect().then((ok: bool): undefined => {
-        if (settled) return undefined;
-        settled = true;
-        if (ok) {
+        if (this.connectSettled) return undefined;
+        this.connectSettled = true;
+        if (ok && this.state === "ready") {
           parts.resolve(undefined);
         } else {
           parts.reject(new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: handshake failed"));
@@ -219,14 +232,37 @@ export class RedisClient {
       return "OK";
     }
     if (this.poolWorkers.length > 0) {
+      // Do not await a QUIT reply per worker: on the cp3 0.4.0 runtime
+      // a later worker's QUIT reply/close may never be delivered after
+      // an earlier worker quits, leaving quit() unsettled forever.
+      // Instead write QUIT to every ready worker first (recording any
+      // real send error), then close every worker locally. quit()
+      // resolves only after all workers are actually closed locally;
+      // a recorded send error is thrown after that cleanup.
+      let sendFailed = false;
+      let sendFailure = "redis: failed to send QUIT to pooled worker";
       for (const worker of this.poolWorkers) {
         if (worker.state === "ready") {
-          await worker.sendCommand(["QUIT"]);
+          try {
+            worker.writeRaw(["QUIT"]);
+          } catch (err) {
+            if (!sendFailed) {
+              sendFailed = true;
+              const error = err instanceof Error ? err : new Error("redis: failed to send QUIT to pooled worker");
+              sendFailure = error.message;
+            }
+          }
         }
+      }
+      for (const worker of this.poolWorkers) {
+        await worker.disconnect();
       }
       this.poolWorkers = [];
       this.state = "end";
       this.bus.emit("end");
+      if (sendFailed) {
+        throw new Error(sendFailure);
+      }
       return "OK";
     }
     const reply = await this.sendCommand(["QUIT"]);
@@ -585,6 +621,7 @@ export class RedisClient {
         this.bus.emit("error", error.message);
         return false;
       }
+      if (this.state === "end") return false;
       this.state = "ready";
       this.flushOffline();
       this.bus.emit("ready");
