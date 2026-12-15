@@ -8,6 +8,7 @@
 
 import console from "std/console";
 import process from "std/process";
+import { createTcpServer } from "std/network";
 import { createClient, SetOptions } from "redis";
 
 async function main(): Promise<undefined> {
@@ -159,6 +160,117 @@ async function main(): Promise<undefined> {
   console.log("CASE pool-echo-5:", await poolEcho5);
   console.log("CASE pool-quit:", await pooled.quit());
   console.log("CASE main-ping-after-pool:", await redis.ping("still alive"));
+
+  // ---- connection lifecycle events (ready/error/close/end, single-flight)
+  let eventReady = 0;
+  let eventReadyGeneric = 0;
+  let eventEnd = 0;
+  let eventClose = 0;
+  const eventClient = createClient("redis://127.0.0.1:16379");
+  eventClient.onReady((): undefined => { eventReady = eventReady + 1; return undefined; });
+  eventClient.on("ready", (arg: string): undefined => { eventReadyGeneric = eventReadyGeneric + 1; return undefined; });
+  eventClient.onEnd((): undefined => { eventEnd = eventEnd + 1; return undefined; });
+  eventClient.onClose((): undefined => { eventClose = eventClose + 1; return undefined; });
+  const eventConnect1 = eventClient.connect();
+  const eventConnect2 = eventClient.connect();
+  await eventConnect1;
+  await eventConnect2;
+  await eventClient.connect();
+  console.log("CASE event-ready:", eventReady, eventReadyGeneric, eventClient.isReady());
+  console.log("CASE event-singleflight-ping:", await eventClient.ping("singleflight"));
+  await eventClient.quit();
+  console.log("CASE event-quit-end:", eventEnd, eventClose);
+
+  let disconnectEnd = 0;
+  let disconnectClose = 0;
+  const disconnectClient = createClient("redis://127.0.0.1:16379");
+  disconnectClient.onEnd((): undefined => { disconnectEnd = disconnectEnd + 1; return undefined; });
+  disconnectClient.onClose((): undefined => { disconnectClose = disconnectClose + 1; return undefined; });
+  await disconnectClient.connect();
+  await disconnectClient.disconnect();
+  console.log("CASE event-disconnect-end:", disconnectEnd, disconnectClose);
+
+  // Dead port: connect rejects (ECONNREFUSED), "error" fires per attempt
+  // with the message string, and the same instance can retry connect().
+  let deadErrCount = 0;
+  let deadErrGeneric = 0;
+  let deadErrMsg = "";
+  let deadRejected = 0;
+  const deadClient = createClient("redis://127.0.0.1:6399");
+  deadClient.onError((err: string): undefined => { deadErrCount = deadErrCount + 1; deadErrMsg = err; return undefined; });
+  deadClient.on("error", (err: string): undefined => { deadErrGeneric = deadErrGeneric + 1; return undefined; });
+  try { await deadClient.connect(); } catch { deadRejected = deadRejected + 1; }
+  try { await deadClient.connect(); } catch { deadRejected = deadRejected + 1; }
+  console.log("CASE event-error:", deadRejected, deadErrCount, deadErrGeneric, deadErrMsg.length > 0);
+
+  // A command on a never-connected client establishes the connection.
+  const autoClient = createClient("redis://127.0.0.1:16379");
+  console.log("CASE event-autoconnect:", await autoClient.ping("auto-ok"), autoClient.isReady());
+  await autoClient.disconnect();
+
+  // Unexpected socket close: a fake RESP peer accepts, then closes the
+  // socket without replying to KILLME. The pending command rejects,
+  // "close" (not "end") fires, and the next command reconnects.
+  const fakeServer = createTcpServer({});
+  fakeServer.on("connection", (socket) => {
+    socket.on("data", (chunk) => {
+      const text = `${chunk}`;
+      if (text.indexOf("KILLME") >= 0) {
+        socket.close();
+      } else if (text.indexOf("QUIT") >= 0) {
+        socket.write("+OK\r\n");
+      } else {
+        socket.write("$4\r\npong\r\n");
+      }
+      return undefined;
+    });
+    socket.on("error", (err) => {
+      console.log("fake-server-socket-error");
+      return undefined;
+    });
+    return undefined;
+  });
+  fakeServer.on("error", (err) => {
+    console.log("fake-server-error");
+    return undefined;
+  });
+  const fakeListening = Promise.withResolvers<string>();
+  fakeServer.listen(16479, () => { fakeListening.resolve("up"); return undefined; });
+  await fakeListening.promise;
+  let victimReady = 0;
+  let victimClose = 0;
+  let victimEnd = 0;
+  let killRejected = false;
+  const victimClosed = Promise.withResolvers<string>();
+  const victim = createClient("redis://127.0.0.1:16479");
+  victim.onReady((): undefined => { victimReady = victimReady + 1; return undefined; });
+  victim.onClose((): undefined => { victimClose = victimClose + 1; victimClosed.resolve("closed"); return undefined; });
+  victim.onEnd((): undefined => { victimEnd = victimEnd + 1; return undefined; });
+  await victim.connect();
+  try { await victim.sendCommand(["KILLME"]); } catch { killRejected = true; }
+  await victimClosed.promise;
+  console.log("CASE event-close:", killRejected, victimClose, victimEnd, victim.isReady());
+  console.log("CASE event-reconnect:", await victim.ping("back-again"), victimReady, victim.isReady());
+  await victim.quit();
+  console.log("CASE event-close-quit-end:", victimEnd, victimClose);
+  fakeServer.close();
+
+  // Pooled client: same event names; "ready" fires once when the pool is
+  // usable, "end" on quit(). Concurrent connect() calls share one attempt.
+  let pooledReady = 0;
+  let pooledReadyGeneric = 0;
+  let pooledEnd = 0;
+  const pooledEvents = createClient("redis://127.0.0.1:16379", { concurrency: 2 });
+  pooledEvents.onReady((): undefined => { pooledReady = pooledReady + 1; return undefined; });
+  pooledEvents.on("ready", (arg: string): undefined => { pooledReadyGeneric = pooledReadyGeneric + 1; return undefined; });
+  pooledEvents.onEnd((): undefined => { pooledEnd = pooledEnd + 1; return undefined; });
+  const pooledEventConnect1 = pooledEvents.connect();
+  const pooledEventConnect2 = pooledEvents.connect();
+  await pooledEventConnect1;
+  await pooledEventConnect2;
+  console.log("CASE pooled-event-ready:", pooledReady, pooledReadyGeneric, pooledEvents.isReady(), await pooledEvents.echo("pool-event-ok"));
+  await pooledEvents.quit();
+  console.log("CASE pooled-event-end:", pooledEnd);
 
   console.log("CASE flushdb:", await redis.flushdb());
   console.log("CASE flushall:", await redis.flushall());

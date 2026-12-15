@@ -11,7 +11,7 @@
 
 ### Install
 
-Download `redis.cp3pak` from the [v0.2.0 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.2.0), then install it with CP3:
+Download `redis.cp3pak` from the [v0.2.2 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.2.2), then install it with CP3:
 
 ```sh
 cp3 install redis.cp3pak
@@ -65,6 +65,67 @@ The pool distributes commands across its connections in round-robin order. `conc
 
 Each connection keeps replies matched to its own commands. Across different connections, commands can be processed in a different order than they were issued. Use `await` when one operation must finish before the next begins.
 
+## Connection lifecycle events
+
+Clients (single or pooled) emit these events, node-redis style:
+
+| Event | Fired when |
+| --- | --- |
+| `ready` | Connected and ready for commands. On a pooled client, when every pooled connection is usable. |
+| `connect` | The TCP connection is up (single client: before AUTH/SELECT completes; pool: a pool connect attempt started). |
+| `error` | A connection, handshake, protocol, or pooled-worker error. The handler receives the error message as a `string`. |
+| `close` | The socket closed unexpectedly (server dropped/reset the connection, a protocol error, or a failed connect attempt). The client is no longer ready; see "Reconnecting" below. |
+| `end` | The client was deliberately ended with `quit()` or `disconnect()`. |
+
+Register handlers before `connect()`. The typed helpers take zero-argument handlers for the payload-less events and are the recommended form:
+
+```ts
+let cacheReady = false;
+const redis = createClient("redis://127.0.0.1:6379", { concurrency: 4 });
+redis.onReady((): undefined => {
+  cacheReady = true;
+  return undefined;
+});
+redis.onError((err: string): undefined => {
+  cacheReady = false;
+  console.log("redis error:", err);
+  return undefined;
+});
+redis.onClose((): undefined => {
+  cacheReady = false;
+  return undefined;
+});
+redis.onEnd((): undefined => {
+  cacheReady = false;
+  return undefined;
+});
+await redis.connect();
+```
+
+The generic `on(event, handler)` / `once()` / `off()` form also works — its handler receives the event's first payload as a string (`"error"` carries the message; payload-less events carry no meaningful value, so declare the parameter and ignore it):
+
+```ts
+redis.on("error", (err: string): undefined => {
+  console.log("redis error:", err);
+  return undefined;
+});
+redis.on("ready", (arg: string): undefined => {
+  // "ready" has no payload; ignore arg, or use onReady() above.
+  return undefined;
+});
+```
+
+> Do **not** pass a zero-argument handler to generic `on()` (e.g. `redis.on("ready", () => { ... })`): on CP3 0.4.0 every generic-`on()` listener must declare the one string parameter — a zero-argument arrow fails C++ compilation against the listener type (a pre-existing compiler codegen limitation with `Listener` boxing, not specific to this client). That is exactly what `onReady()` / `onClose()` / `onEnd()` / `onConnect()` are for. `onError((err: string) => ...)` is equivalent to `on("error", ...)`.
+
+`isReady()` reports the same state synchronously: `redis.isReady()` is `true` only while ready for commands.
+
+### Reconnecting and single-flight `connect()`
+
+- `connect()` is single-flight: calling it while an attempt is in flight returns that same pending outcome (no second socket), and calling it while already ready resolves immediately. Concurrent callers and internal reconnects share one attempt.
+- Commands issued while a connect is in flight wait for it. Commands issued on a fresh client, after a failed connect, or after an unexpected close (`close`) start a connection attempt themselves — after Redis comes back, the next command on the same client succeeds without recreating it. (Subscribing still requires an explicit `connect()` first.)
+- If a pooled connection is lost unexpectedly, the pool emits `error` (forwarded from the worker) and `close`, discards its workers, and the next command/`connect()` re-establishes the whole pool.
+- After a deliberate `quit()` / `disconnect()` (`end`), the instance is finished: commands reject and `connect()` throws. Create a new client to reconnect deliberately.
+
 ## SET options
 
 Pass a `SetOptions` instance as the third argument to `set()`:
@@ -88,14 +149,14 @@ Supported flags are `EX`, `PX`, `EXAT`, `PXAT`, `KEEPTTL`, `NX`, `XX`, and `GET`
 | Lists | `lpush`, `rpush`, `lpop`, `rpop`, `llen`, `lindex`, `lset`, `lrem`, `ltrim`, `lrange` |
 | Sets | `sadd`, `srem`, `smembers`, `sismember`, `scard`, `spop` |
 | Server | `ping`, `echo`, `publish`, `select`, `dbsize`, `flushdb`, `flushall` |
-| Connection | `connect`, `disconnect`, `quit`, `on`, `once`, `off` |
+| Connection | `connect`, `disconnect`, `quit`, `on`, `once`, `off`, `onReady`, `onError`, `onClose`, `onEnd`, `onConnect`, `isReady` |
 | Pub/Sub | `subscribe`, `unsubscribe`, `psubscribe`, `punsubscribe`, `onMessage`, `onPatternMessage` |
 
 `hgetall()` returns a `Map<string, string>`. `sendCommand(["COMMAND", "arg"])` sends a raw command and returns a `Promise<Frame>`. Redis integer replies and integer command arguments use `i64` (RESP integers are signed 64-bit, and millisecond timestamps exceed `i32`); ports, timeouts, database indexes, and `concurrency` use `i32`; flags use `bool`.
 
 ## Connection behavior
 
-The client supports `redis://[username[:password]@]host[:port][/database]`. It authenticates and selects the requested database when connecting. The default TCP connection timeout is 10 seconds. Commands submitted while `connect()` is in progress wait until the connection is ready.
+The client supports `redis://[username[:password]@]host[:port][/database]`. It authenticates and selects the requested database when connecting. The default TCP connection timeout is 10 seconds. Commands submitted while `connect()` is in progress wait until the connection is ready, and commands submitted on a never-connected or unexpectedly-closed client start a (single-flight) connect attempt — see "Connection lifecycle events". A connect attempt to a dead port rejects with the connection error (e.g. `ECONNREFUSED`) and fires `error`; the same client can retry `connect()` afterwards.
 
 ## Pub/Sub
 

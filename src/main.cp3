@@ -21,7 +21,10 @@
 // Wire protocol: RESP2. Each TCP connection has an independent FIFO of pending
 // replies. Optional pool connections distribute commands round-robin; commands
 // issued while `connect()` is in flight wait until all connections complete
-// AUTH/SELECT and are ready.
+// AUTH/SELECT and are ready. Lifecycle events ("ready" | "error" | "close" |
+// "end" | "connect") fire on the client bus; connect() is single-flight and,
+// after an unexpected close, the next command or connect() re-establishes
+// the connection on the same instance.
 //
 // Transport: raw TCP via `std/network`, IPv4 only. Pub/Sub mode routes message
 // frames separately from command replies; applications should dedicate one

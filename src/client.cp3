@@ -16,7 +16,7 @@ import { parseRedisUrl } from "./connection/url.cp3";
 // ---------------------------------------------------------------------------
 
 export class RedisClient {
-  /** Event bus: "connect" | "ready" | "error" (err: string) | "end". */
+  /** Event bus: "connect" | "ready" | "error" (message: string) | "close" | "end". */
   bus!: EventEmitter;
 
   // The live socket is captured by these closures at connect() time (native
@@ -26,7 +26,17 @@ export class RedisClient {
   sockClose!: () => undefined;
   pending!: Fifo;
   offline!: Fifo;
-  state!: string;             // "closed" | "connecting" | "ready" | "end"
+  state!: string;             // "closed" (initial, or reconnectable after a failed
+                              //   connect / unexpected socket close) | "connecting"
+                              //   | "ready" | "end" (deliberate quit()/disconnect();
+                              //   terminal for this instance)
+  connectPromise!: Promise<undefined>;
+  hasConnectPromise!: bool;
+  // Set by quit()/forceClose() before the socket close that deliberate
+  // ending causes: the close handler then finalizes via forceClose
+  // ("end") instead of the unexpected-close path ("close"), so a quit()
+  // racing the server's post-QUIT close emits "end" exactly once.
+  ending!: bool;
   buffer!: string;
   host!: string;
   port!: i32;
@@ -78,25 +88,79 @@ export class RedisClient {
     }
     this.connectTimeout = options.connectTimeout;
     this.connectSettled = false;
+    // Placeholder resolved promise; replaced by the real in-flight attempt
+    // in connect(). hasConnectPromise gates its use.
+    const placeholder = Promise.withResolvers<undefined>();
+    placeholder.resolve(undefined);
+    this.connectPromise = placeholder.promise;
+    this.hasConnectPromise = false;
+    this.ending = false;
     this.concurrency = options.concurrency;
     this.lastSocketErrorMessage = '';
   }
 
   // --- events ---------------------------------------------------------------
 
-  on(event: string, listener: (...args: object[]) => undefined): undefined {
+  // Generic registration. The listener takes the event's first payload as a
+  // string: "error" carries the error message string; the lifecycle events
+  // ("connect" | "ready" | "close" | "end") carry no payload, so declare
+  // the parameter and ignore it -- or prefer the typed helpers below,
+  // which take zero-argument handlers for those events. (The variadic
+  // `(...args: object[])` signature
+  // this used to have cannot be called from user modules at all on cp3
+  // 0.4.0: codegen does not box an arrow into `Listener` for a
+  // package-defined method, so every listener failed C++ compilation.
+  // A concrete `(arg: string) => undefined` signature boxes like the
+  // `onMessage` adapters below.)
+  on(event: string, listener: (arg: string) => undefined): undefined {
     this.bus.on(event, listener);
     return undefined;
   }
 
-  once(event: string, listener: (...args: object[]) => undefined): undefined {
+  once(event: string, listener: (arg: string) => undefined): undefined {
     this.bus.once(event, listener);
     return undefined;
   }
 
-  off(event: string, listener: (...args: object[]) => undefined): undefined {
+  off(event: string, listener: (arg: string) => undefined): undefined {
     this.bus.off(event, listener);
     return undefined;
+  }
+
+  // Typed lifecycle registration (preferred for the payload-less events:
+  // zero-argument handlers cannot be passed to generic `on()` -- see above).
+  // Pool clients emit the same events: "ready" once every pooled connection
+  // is usable, "error" when a pooled connection fails, "close" when a pooled
+  // connection is lost unexpectedly (the pool then discards its workers and
+  // the next command/connect re-establishes it), "end" on pool quit().
+  onConnect(handler: () => undefined): undefined {
+    this.bus.on("connect", (arg: string): undefined => { handler(); return undefined; });
+    return undefined;
+  }
+
+  onReady(handler: () => undefined): undefined {
+    this.bus.on("ready", (arg: string): undefined => { handler(); return undefined; });
+    return undefined;
+  }
+
+  onError(handler: (err: string) => undefined): undefined {
+    this.bus.on("error", (err: string): undefined => { handler(err); return undefined; });
+    return undefined;
+  }
+
+  onClose(handler: () => undefined): undefined {
+    this.bus.on("close", (arg: string): undefined => { handler(); return undefined; });
+    return undefined;
+  }
+
+  onEnd(handler: () => undefined): undefined {
+    this.bus.on("end", (arg: string): undefined => { handler(); return undefined; });
+    return undefined;
+  }
+
+  /** True while connected and ready for commands (pool: every worker ready). */
+  isReady(): bool {
+    return this.state === "ready";
   }
 
   onMessage(listener: (channel: string, message: string) => undefined): undefined {
@@ -133,7 +197,17 @@ export class RedisClient {
 
   // --- connection lifecycle --------------------------------------------------
 
+  // Single-flight: while a connect attempt is in flight, further connect()
+  // calls return the same pending outcome (no second socket); once ready,
+  // connect() resolves immediately. From "closed" (initial state, a failed
+  // attempt, or an unexpected socket close) connect() starts a fresh
+  // attempt on this same instance. From "end" (deliberate quit() /
+  // disconnect()) it throws, as before.
   async connect(): Promise<undefined> {
+    if (this.state === "ready") return undefined;
+    if (this.state === "connecting" && this.hasConnectPromise) {
+      return await this.connectPromise;
+    }
     if (this.state !== "closed") {
       throw new Error("redis: connect() was already called (state: " + this.state + ")");
     }
@@ -144,17 +218,28 @@ export class RedisClient {
       this.concurrency = 1;
     }
     this.state = "connecting";
+    this.ending = false;
 
     if (this.concurrency > 1) {
-      return await this.connectPool();
+      const attempt = this.connectPool();
+      this.connectPromise = attempt;
+      this.hasConnectPromise = true;
+      return await attempt;
     }
 
     const parts = Promise.withResolvers<undefined>();
+    this.connectPromise = parts.promise;
+    this.hasConnectPromise = true;
     this.connectSettled = false;
+    // A reconnect starts with a clean reassembly buffer / error slate: a
+    // partial frame left by the superseded socket must not be prepended
+    // to the new socket's replies.
+    this.buffer = "";
+    this.lastSocketErrorMessage = "";
     const fail = (err: Error): undefined => {
       if (this.connectSettled) return undefined;
       this.connectSettled = true;
-      this.forceClose(err);
+      this.closeUnexpected(err);
       parts.reject(err);
       return undefined;
     };
@@ -173,7 +258,25 @@ export class RedisClient {
       // can be delivered while another client is connecting, and the
       // old `state !== "ready"` check treated "end" as a pre-ready
       // failure, spuriously rejecting the in-flight connect.
-      if (this.state === "end") return undefined;
+      //
+      // There is deliberately NO captured-generation guard here (or in
+      // the close/connect/data handlers): probed live on cp3 0.4.0, a
+      // numeric local captured by these handler closures is aliased
+      // across connect() invocations of every instance -- after one
+      // client reconnects (its generation becomes 2), a long-lived
+      // generation-1 client's handler reads captured=2 vs this=1 and
+      // discards its replies. The runtime delivers each socket's events
+      // to that socket's handlers with the correct `this` (probed), and
+      // the per-instance state checks below (end/closed) are what
+      // neutralize superseded-socket events, so they are sufficient.
+      if (this.state === "end" || this.ending) {
+        if (!this.connectSettled) {
+          this.connectSettled = true;
+          parts.reject(new Error(`${err}`));
+        }
+        return undefined;
+      }
+      if (this.state === "closed") return undefined;
       const message = `${err}`;
       this.lastSocketErrorMessage = message;
       this.bus.emit("error", message);
@@ -181,7 +284,22 @@ export class RedisClient {
       return undefined;
     });
     sock.on("close", (): undefined => {
-      if (this.state === "end") return undefined;
+      if (this.state === "end" || this.ending) {
+        // Deliberate end (or a quit() in flight: the server closes after
+        // its QUIT reply, and that close can be delivered before quit()'s
+        // continuation runs): settle any unsettled connect attempt so
+        // awaiters are not left hanging, and finalize via forceClose
+        // ("end" exactly once) rather than the unexpected-close path.
+        if (!this.connectSettled) {
+          this.connectSettled = true;
+          parts.reject(new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: connection closed before ready"));
+        }
+        if (this.state !== "end") {
+          this.forceClose(new Error("redis: connection closed during quit"));
+        }
+        return undefined;
+      }
+      if (this.state === "closed") return undefined;
       const wasConnecting = this.state === "connecting";
       this.onSocketClose();
       if (wasConnecting && !this.connectSettled) {
@@ -197,7 +315,9 @@ export class RedisClient {
         if (ok && this.state === "ready") {
           parts.resolve(undefined);
         } else {
-          parts.reject(new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: handshake failed"));
+          const error = new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: handshake failed");
+          if (this.state !== "end") this.closeUnexpected(error);
+          parts.reject(error);
         }
         return undefined;
       });
@@ -243,6 +363,10 @@ export class RedisClient {
       let sendFailure = "redis: failed to send QUIT to pooled worker";
       for (const worker of this.poolWorkers) {
         if (worker.state === "ready") {
+          // Deliberate pool quit: suppress the workers' unexpected-close
+          // path (their post-QUIT close must not discard the pool or emit
+          // a spurious pool "close" mid-quit).
+          worker.ending = true;
           try {
             worker.writeRaw(["QUIT"]);
           } catch (err) {
@@ -265,6 +389,11 @@ export class RedisClient {
       }
       return "OK";
     }
+    // Mark ending before the QUIT round-trip: the server closes the
+    // socket right after its QUIT reply, and that close can be delivered
+    // before this continuation runs forceClose. The close handler's
+    // ending branch finalizes as "end" (exactly once) in that race.
+    this.ending = true;
     const reply = await this.sendCommand(["QUIT"]);
     this.forceClose(new Error("redis: QUIT sent; closing"));
     return reply.kind === KIND_STRING ? reply.text : "OK";
@@ -272,8 +401,13 @@ export class RedisClient {
 
   // --- command plumbing -----------------------------------------------------
 
-  /** Low-level: run a raw command, get the raw Frame (or an Error rejection). */
-  sendCommand(args: string[]): Promise<Frame> {
+  /** Low-level: run a raw command, get the raw Frame (or an Error rejection).
+   *  Commands issued while "connecting" wait for the in-flight attempt, and
+   *  commands issued while "closed" (never connected, a failed connect, or
+   *  an unexpected socket close) start one -- connect() is single-flight,
+   *  so concurrent commands share a single socket/attempt. A command on a
+   *  deliberately ended client ("end") rejects immediately. */
+  async sendCommand(args: string[]): Promise<Frame> {
     const parts = Promise.withResolvers<Frame>();
     const cmd = new PendingCommand(
       args,
@@ -282,19 +416,24 @@ export class RedisClient {
       true,
     );
 
-    if (this.state === "ready") {
-      if (this.poolWorkers.length > 0) {
-        this.dispatchPoolCommand(cmd);
-      } else {
-        this.writeRaw(args);
-        this.pending.push(cmd);
+    if (this.state !== "ready") {
+      if (this.state === "end") {
+        parts.reject(new Error("redis: client is closed; call connect() first"));
+        return await parts.promise;
       }
-    } else if (this.state === "connecting") {
-      this.offline.push(cmd);
-    } else {
-      parts.reject(new Error("redis: client is closed; call connect() first"));
+      // "connecting": join the in-flight attempt. "closed": start one.
+      await this.connect();
+      if (this.state !== "ready") {
+        throw new Error("redis: client is closed; call connect() first");
+      }
     }
-    return parts.promise;
+    if (this.poolWorkers.length > 0) {
+      this.dispatchPoolCommand(cmd);
+    } else {
+      this.writeRaw(args);
+      this.pending.push(cmd);
+    }
+    return await parts.promise;
   }
 
   // --- typed commands --------------------------------------------------------
@@ -618,7 +757,11 @@ export class RedisClient {
       } catch (err) {
         const error = err instanceof Error ? err : new Error("redis: handshake failed");
         this.lastSocketErrorMessage = error.message;
-        this.bus.emit("error", error.message);
+        // Only report a handshake failure that is still in flight: if the
+        // socket error handler already failed this attempt (state
+        // "closed", error already emitted) or the client deliberately
+        // ended (state "end"), emitting again would duplicate/spurious.
+        if (this.state === "connecting") this.bus.emit("error", error.message);
         return false;
       }
       if (this.state === "end") return false;
@@ -675,6 +818,17 @@ export class RedisClient {
         options.concurrency = 1;
         const worker = new RedisClient(options);
         this.poolWorkers.push(worker);
+        // Forward worker lifecycle failure to the pool bus once the pool is
+        // ready. During pool connect the pool is "connecting" and
+        // connectPool reports the failure itself (exactly once) below.
+        worker.onError((message: string): undefined => {
+          if (this.state === "ready") this.bus.emit("error", message);
+          return undefined;
+        });
+        worker.onClose((): undefined => {
+          this.onPoolWorkerClose();
+          return undefined;
+        });
         await worker.connect();
       }
     } catch (err) {
@@ -688,11 +842,24 @@ export class RedisClient {
         await worker.disconnect();
       }
       this.poolWorkers = [];
-      this.state = "end";
-      this.rejectOffline(error);
-      this.bus.emit("error", error.message);
-      this.bus.emit("end");
+      if (this.state !== "end") {
+        // Failed attempt (not a deliberate end): leave the pool
+        // reconnectable from "closed" -- the next connect()/command
+        // re-establishes it on this same instance.
+        this.state = "closed";
+        this.rejectOffline(error);
+        this.bus.emit("error", error.message);
+        this.bus.emit("close");
+      }
       throw error;
+    }
+    if (this.state === "end") {
+      // quit()/disconnect() raced the final worker connect.
+      for (const worker of this.poolWorkers) {
+        await worker.disconnect();
+      }
+      this.poolWorkers = [];
+      throw new Error("redis: client ended while connecting");
     }
     this.state = "ready";
     this.flushOffline();
@@ -791,9 +958,31 @@ export class RedisClient {
     return false;
   }
 
+  // A pooled worker's socket died unexpectedly: the pool is no longer
+  // usable. Mark it reconnectable ("closed"), emit "close" on the pool bus
+  // (the worker's "error", if any, was already forwarded), and discard
+  // every worker -- disconnecting the survivors rejects their pending
+  // commands. The next command/connect() re-establishes the whole pool.
+  // (Deliberate worker disconnects emit "end", not "close", so pool
+  // quit()/disconnect() never enter here; failures during pool connect
+  // are reported once by connectPool, hence the "ready" guard.)
+  private onPoolWorkerClose(): undefined {
+    if (this.state !== "ready") return undefined;
+    this.state = "closed";
+    const workers = this.poolWorkers;
+    this.poolWorkers = [];
+    this.bus.emit("close");
+    for (const worker of workers) {
+      // Deliberate per-worker close so survivors' pending commands reject;
+      // the single-connection disconnect body completes synchronously.
+      worker.disconnect();
+    }
+    return undefined;
+  }
+
   private onSocketClose(): undefined {
-    if (this.state === "end") return undefined; // forceClose already finalized
-    this.state = "end";
+    if (this.state === "end" || this.state === "closed") return undefined; // already finalized
+    this.state = "closed";
     const error = new Error(this.lastSocketErrorMessage.length > 0 ? this.lastSocketErrorMessage : "redis: connection closed");
     while (true) {
       const cmd = this.pending.pop();
@@ -811,13 +1000,44 @@ export class RedisClient {
         break;
       }
     }
-    this.bus.emit("end");
+    this.bus.emit("close");
+    return undefined;
+  }
+
+  // Unexpected-loss teardown (socket error while connecting, handshake or
+  // protocol failure): close the socket, reject everything pending, land
+  // in the reconnectable "closed" state and emit "close". Callers emit
+  // "error" first where an error message exists. Distinct from
+  // forceClose(), the deliberate quit()/disconnect() path ("end", terminal).
+  private closeUnexpected(reason: Error): undefined {
+    if (this.state === "end" || this.state === "closed") return undefined;
+    this.state = "closed";
+    this.sockEnd();
+    this.sockClose();
+    while (true) {
+      const cmd = this.pending.pop();
+      if (cmd.real !== false) {
+        cmd.reject(reason);
+      } else {
+        break;
+      }
+    }
+    while (true) {
+      const cmd = this.offline.pop();
+      if (cmd.real !== false) {
+        cmd.reject(reason);
+      } else {
+        break;
+      }
+    }
+    this.bus.emit("close");
     return undefined;
   }
 
   private forceClose(reason: Error): undefined {
     if (this.state === "end") return undefined;
     this.state = "end";
+    this.ending = true;
     this.sockEnd();
     this.sockClose();
     while (true) {
@@ -843,7 +1063,7 @@ export class RedisClient {
   private protocolError(error: Error): undefined {
     this.lastSocketErrorMessage = error.message;
     this.bus.emit("error", error.message);
-    this.forceClose(error);
+    this.closeUnexpected(error);
     return undefined;
   }
 }
