@@ -1,0 +1,312 @@
+// redis-cp3 - shared-client wrapper: many local wrappers, ONE pool head.
+//
+// A SharedRedisClient is a RedisClient subclass whose command path forwards
+// to a single shared pool head instead of sockets owned by this instance.
+// Everything else (typed helpers, event registration, isReady) is inherited:
+// the typed helpers call this.sendCommand(), which is overridden here to
+// forward to the shared head, and the inherited EventEmitter bus stays
+// worker-local (see "Events" below).
+//
+// SharedResource<T> is the typed handle. The compiler infers T from
+// the factory return type. The fourth argument runs the owner-thread
+// finalizer after the last handle and pending operation releases it.
+// The factory below captures only primitive copies (strings/ints): it runs
+// on the owner thread, so no caller-thread object crosses into it. The head
+// it builds is a plain RedisClient with shared=false whose constructor
+// re-merges the same fields (the dummy URL carries no parts, exactly like
+// the pool-worker options in client.cp3's connectPool()).
+//
+// Events are WORKER-LOCAL by design. Caller listeners are never registered
+// on the shared head (they would run on the owner thread/loop and alias
+// caller state unsafely), so nothing from the head's bus reaches this
+// wrapper. Instead this wrapper emits on its own inherited bus:
+//   "connect" - this wrapper started its first getOrCreate attempt;
+//   "ready"   - the shared head was acquired and is usable by this wrapper;
+//   "error"   - this wrapper's getOrCreate/factory attempt failed (the same
+//               failure also rejects the awaiting connect()/command);
+//   "end"     - this wrapper quit()/disconnect()/release()d (exactly once).
+// "close" is never emitted locally: an unexpected head loss is not fanned
+// out to wrappers. The next command on any wrapper surfaces the failure as
+// a rejection (and the head's own auto-reconnect applies on the owner side).
+// Ordinary forwarded-command rejections propagate to the awaiting caller and
+// do not also emit "error" (divergence from the non-shared client, documented
+// in the README).
+//
+// Pub/Sub is rejected: pubsubMode is per-connection protocol state, and a
+// shared pool connection cannot be dedicated to one caller's subscriptions.
+// subscribe()/psubscribe()/onMessage()/onPatternMessage() throw a clear
+// error; unsubscribe()/punsubscribe() are harmless no-ops (this wrapper
+// never subscribed). Use a separate non-shared client for subscriptions.
+
+import { SharedResource } from "std/concurrency";
+import { RedisClient } from "./client.cp3";
+import { CreateClientOptions } from "./types/options.cp3";
+import { Frame } from "./lib/frame.cp3";
+import { flatString, flatInt } from "./utils/flatten.cp3";
+
+/**
+ * Canonical sharing key, built ONLY from merged/defaulted connection fields
+ * (the values RedisClient's constructor derived from the URL + explicit
+ * overrides): host and port already carry the url.cp3 defaults (127.0.0.1 /
+ * 6379), username/password are the as-parsed strings (percent-encoded
+ * credentials stay exactly as parsed; no decoding here), and database is
+ * folded so "absent" and an explicit 0 are the same key. `concurrency` and
+ * `connectTimeout` are deliberately EXCLUDED: the first factory wins for
+ * pool sizing and timeout, later callers with different values still join
+ * the same head. Every string field is length-prefixed so delimiter bytes
+ * inside a host/credential cannot forge a collision with another key.
+ */
+export function sharedCanonicalKey(
+  host: string,
+  port: i32,
+  username: string,
+  password: string,
+  database: i32,
+): string {
+  return (
+    "redis-cp3-shared/v1" +
+    "|host:" + String(host.length) + ":" + host +
+    "|port:" + String(port) +
+    "|username:" + String(username.length) + ":" + username +
+    "|password:" + String(password.length) + ":" + password +
+    "|database:" + String(database)
+  );
+}
+
+const SHARED_PUBSUB_ERROR =
+  "redis: Pub/Sub is not available on a shared client (pubsubMode is per-connection state); use a separate non-shared client for subscriptions";
+
+/** Local wrapper over the one shared pool head for its canonical key. */
+export class SharedRedisClient extends RedisClient {
+  private sharedKey!: string;
+  // Same definite-assignment + has-flag idiom as RedisClient.connectPromise.
+  private handlePromise!: Promise<SharedResource<RedisClient>>;
+  private hasHandlePromise: bool = false;
+  private attemptId: i32 = 0;
+  private sharedReleased: bool = false;
+
+  constructor(options: CreateClientOptions) {
+    super(options);
+    // super() has merged URL + overrides into this.host/this.port/
+    // this.username/this.password/this.database with url.cp3 defaults.
+    // The key folds an absent database to 0; the head options below keep
+    // -1 for absent so the head sends no SELECT (pre-shared wire behavior).
+    this.sharedKey = sharedCanonicalKey(
+      this.host,
+      this.port,
+      flatString(this.username, ""),
+      flatString(this.password, ""),
+      flatInt(this.database, 0),
+    );
+  }
+
+  // --- lifecycle ------------------------------------------------------------
+
+  override async connect(): Promise<undefined> {
+    if (this.sharedReleased || this.state === "end") {
+      throw new Error("redis: connect() was already called (state: end)");
+    }
+    if (this.state === "ready") return undefined;
+    if (this.state !== "connecting") this.state = "connecting";
+    try {
+      await this.ensureShared();
+    } catch (err) {
+      if (this.state === "connecting") this.state = "closed";
+      throw err instanceof Error ? err : new Error(`${err}`);
+    }
+    return undefined;
+  }
+
+  /** Release ONLY this wrapper's reference; never ends the shared pool. */
+  override async quit(): Promise<string> {
+    await this.releaseSharedLocal();
+    return "OK";
+  }
+
+  /** Release ONLY this wrapper's reference; never ends the shared pool. */
+  override async disconnect(): Promise<undefined> {
+    await this.releaseSharedLocal();
+    return undefined;
+  }
+
+  /** Explicit alias for quit()/disconnect() on a shared wrapper. */
+  async release(): Promise<undefined> {
+    await this.releaseSharedLocal();
+    return undefined;
+  }
+
+  // --- command plumbing -------------------------------------------------------
+
+  // Typed helpers (get/set/echo/...) are inherited and call this method, so
+  // overriding sendCommand forwards the whole command surface to the head.
+  override async sendCommand(args: string[]): Promise<Frame> {
+    if (this.sharedReleased || this.state === "end") {
+      throw new Error("redis: client is closed; call connect() first");
+    }
+    // Commands that switch the protocol to subscription mode are unsafe
+    // on a pool used by independent callers. Guard the raw command path too.
+    if (args.length > 0) {
+      const command = args[0].toLowerCase();
+      if (command === "quit") {
+        throw new Error("redis: sendCommand QUIT is not allowed on a shared client; call quit() to release only this wrapper");
+      }
+      if (command === "subscribe" || command === "psubscribe" ||
+          command === "ssubscribe" || command === "unsubscribe" ||
+          command === "punsubscribe" || command === "sunsubscribe") {
+        throw new Error(SHARED_PUBSUB_ERROR);
+      }
+    }
+    const handle = await this.ensureShared();
+    return await handle.sendCommand(args);
+  }
+
+  // --- Pub/Sub: rejected ------------------------------------------------------
+
+  override async subscribe(channel: string): Promise<undefined> {
+    throw new Error(SHARED_PUBSUB_ERROR);
+  }
+
+  override async psubscribe(pattern: string): Promise<undefined> {
+    throw new Error(SHARED_PUBSUB_ERROR);
+  }
+
+  // This wrapper never subscribed; unsubscribing is a harmless no-op.
+  override async unsubscribe(channel: string): Promise<undefined> {
+    return undefined;
+  }
+
+  override async punsubscribe(pattern: string): Promise<undefined> {
+    return undefined;
+  }
+
+  override onMessage(listener: (channel: string, message: string) => undefined): undefined {
+    throw new Error(SHARED_PUBSUB_ERROR);
+  }
+
+  override onPatternMessage(
+    listener: (pattern: string, channel: string, message: string) => undefined,
+  ): undefined {
+    throw new Error(SHARED_PUBSUB_ERROR);
+  }
+
+  // --- shared internals ---------------------------------------------------------
+
+  // Acquire (once per wrapper) the shared head handle. The factory runs on
+  // the owner thread: it builds the pool head with THIS (first) caller's
+  // merged fields - including concurrency and connectTimeout - and connects
+  // it there, so pool sockets live on the owner loop. Concurrent wrappers
+  // for the same key join the same in-flight/ready entry; their factories
+  // never run. A factory failure rejects here (and every other waiter), the
+  // shared entry is evicted by the runtime, and this wrapper drops its
+  // cached promise so the NEXT connect()/command retries getOrCreate fresh.
+  // No package-level module state caches heads: SharedResource is the only
+  // registry, so a dead head can never be served to a later caller.
+  private async ensureSharedHandle(): Promise<SharedResource<RedisClient>> {
+    if (this.sharedReleased) {
+      throw new Error("redis: client is closed; call connect() first");
+    }
+    if (!this.hasHandlePromise) {
+      const headHost = this.host;
+      const headPort = this.port;
+      const headUsername = flatString(this.username, "");
+      const headPassword = flatString(this.password, "");
+      const headDatabase = flatInt(this.database, -1);
+      const headConnectTimeout = this.connectTimeout;
+      const headConcurrency = this.concurrency;
+      try {
+        this.handlePromise = SharedResource.getOrCreate(
+        this.sharedKey,
+        async (): Promise<RedisClient> => {
+          const options = new CreateClientOptions();
+          options.url = "redis://127.0.0.1:6379";
+          options.host = headHost;
+          options.port = headPort;
+          options.username = headUsername;
+          options.password = headPassword;
+          options.database = headDatabase;
+          options.connectTimeout = headConnectTimeout;
+          options.concurrency = headConcurrency;
+          options.shared = false;
+          const head = new RedisClient(options);
+          let failure = new Error("Redis connection failed");
+          try {
+            await head.connect();
+            return head;
+          } catch (err) {
+            failure = err;
+          }
+          await head.disconnect();
+          throw failure;
+        },
+        undefined,
+        async (resource: RedisClient): Promise<undefined> => {
+          await resource.disconnect();
+          return undefined;
+        },
+        );
+        // Set only after the call returned a promise: a synchronous throw
+        // above must not strand hasHandlePromise=true with no attempt.
+        this.hasHandlePromise = true;
+        this.attemptId = this.attemptId + 1;
+        this.bus.emit("connect");
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(`${err}`);
+        this.bus.emit("error", error.message);
+        throw error;
+      }
+    }
+    const attempt = this.handlePromise;
+    const attemptId = this.attemptId;
+    try {
+      return await attempt;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(`${err}`);
+      // Clear + report exactly once per failed attempt even when several
+      // connect()/command awaiters share it; the next call retries fresh.
+      if (this.hasHandlePromise && this.attemptId === attemptId) {
+        this.hasHandlePromise = false;
+        this.bus.emit("error", error.message);
+      }
+      throw error;
+    }
+  }
+
+  // ensureSharedHandle + this wrapper's local ready transition.
+  private async ensureShared(): Promise<SharedResource<RedisClient>> {
+    const handle = await this.ensureSharedHandle();
+    if (this.sharedReleased || this.state === "end") {
+      throw new Error("redis: client is closed; call connect() first");
+    }
+    if (this.state !== "ready") {
+      this.state = "ready";
+      this.bus.emit("ready");
+    }
+    return handle;
+  }
+
+  // Idempotent local release: mark "end" and emit it exactly once, then drop
+  // this wrapper's one acquisition. If the factory is still in flight, wait
+  // for it and release immediately so no reference leaks; if it failed, this
+  // wrapper never acquired anything. Other wrappers are unaffected, and the
+  // shared head is destroyed (on its owner thread) only when the LAST
+  // wrapper releases.
+  private async releaseSharedLocal(): Promise<undefined> {
+    if (this.sharedReleased) return undefined;
+    this.sharedReleased = true;
+    this.state = "end";
+    this.ending = true;
+    this.bus.emit("end");
+    const hadAttempt = this.hasHandlePromise;
+    this.hasHandlePromise = false;
+    if (hadAttempt) {
+      const attempt = this.handlePromise;
+      try {
+        const handle = await attempt;
+        handle.release();
+      } catch {
+        // Factory failed: nothing was acquired by this wrapper.
+      }
+    }
+    return undefined;
+  }
+}

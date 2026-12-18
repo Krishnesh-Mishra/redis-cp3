@@ -1,4 +1,4 @@
-﻿// =============================================================================
+// =============================================================================
 // redis-cp3 - node-redis-style Redis client for CP3
 //
 //   import { createClient, ClientPoolOptions, SetOptions } from "redis";
@@ -9,6 +9,8 @@
 // Package layout (TypeScript-style folders):
 //
 //   src/main.cp3           entry: createClient factory + exports
+//   src/shared_client.cp3  SharedRedisClient: local wrapper over ONE shared
+//                          pool head (shared:true), via SharedResource
 //   src/client.cp3         RedisClient: connect/auth/SELECT/commands/events
 //   src/types/options.cp3  CreateClientOptions, ClientPoolOptions, SetOptions
 //   src/lib/frame.cp3      RESP frame class, parser, encoder
@@ -26,6 +28,12 @@
 // after an unexpected close, the next command or connect() re-establishes
 // the connection on the same instance.
 //
+// With { shared: true } every worker/thread gets a local SharedRedisClient
+// wrapper over ONE shared pool head for the same merged destination (see
+// shared_client.cp3): quit()/disconnect() release only that wrapper, events
+// are worker-local, and Pub/Sub is rejected. The default (shared absent or
+// false) is exactly the per-caller behavior above.
+//
 // Transport: raw TCP via `std/network`, IPv4 only. Pub/Sub mode routes message
 // frames separately from command replies; applications should dedicate one
 // client instance to subscriptions. The installed CP3 TLS backend fails closed,
@@ -42,11 +50,15 @@
 // Engine-order matters to the v0.2.5 frontend: entry-module imports register
 // export names for the transitive annotation pass. Do not remove this line — it
 // is what makes `Fifo` visible to `client.cp3`'s field annotations.
-import { Fifo } from "./que/fifo.cp3";
 import { CreateClientOptions, ClientPoolOptions, SetOptions } from "./types/options.cp3";
 import { Frame } from "./lib/frame.cp3";
 import { RedisClient } from "./client.cp3";
-import { flatString, flatInt } from "./utils/flatten.cp3";
+import { flatString, flatInt, flatBool } from "./utils/flatten.cp3";
+// Imported last on purpose: the Fifo/RedisClient imports above must register
+// their export names for the transitive annotation pass first (see the
+// engine-order note at the top of this file); the shared wrapper builds on
+// RedisClient rather than the other way around.
+import { SharedRedisClient } from "./shared_client.cp3";
 
 /** node-redis-style entrypoint with optional connection-pool settings. */
 function createClient(url?: string, poolOptions?: ClientPoolOptions): RedisClient {
@@ -54,13 +66,20 @@ function createClient(url?: string, poolOptions?: ClientPoolOptions): RedisClien
   options.url = flatString(url, "redis://127.0.0.1:6379");
   if (poolOptions !== undefined) {
     options.concurrency = flatInt(poolOptions.concurrency, 1);
+    options.shared = flatBool(poolOptions.shared, false);
+  }
+  if (options.shared) {
+    return new SharedRedisClient(options);
   }
   return new RedisClient(options);
 }
 
 /** Advanced configuration for explicit host, port, auth, database and timeout overrides. */
 function createClientWithOptions(options: CreateClientOptions): RedisClient {
+  if (options.shared) {
+    return new SharedRedisClient(options);
+  }
   return new RedisClient(options);
 }
 
-export { createClient, createClientWithOptions, RedisClient, Frame, CreateClientOptions, ClientPoolOptions, SetOptions };
+export { createClient, createClientWithOptions, RedisClient, SharedRedisClient, Frame, CreateClientOptions, ClientPoolOptions, SetOptions };

@@ -18,11 +18,25 @@ export class CreateClientOptions {
   connectTimeout: i32 = 10000;
   /** Number of TCP connections in the pool. Must be 0..255; zero uses one. */
   concurrency: i32 = 1;
+  /**
+   * Share ONE underlying pool across every worker/thread that asks for the
+   * same destination: each caller gets a local wrapper over a single shared
+   * pool head (see "Shared clients" in the README). Default false keeps the
+   * per-caller behavior: every client builds its own pool head. `concurrency`
+   * and `connectTimeout` are NOT part of the sharing key: the first shared
+   * caller's factory wins for pool sizing and timeout.
+   */
+  shared: bool = false;
 }
 
-/** Pool settings accepted as createClient(url, { concurrency: 8 }). */
+/**
+ * Pool settings accepted as createClient(url, { concurrency: 8, shared: true }).
+ * `shared` is optional so existing { concurrency: n } literals keep working;
+ * absent means false (per-caller pool, the pre-shared behavior).
+ */
 export interface ClientPoolOptions {
   concurrency: i32;
+  shared?: bool;
 }
 
 export class SetOptions {

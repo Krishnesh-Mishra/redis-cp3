@@ -1,0 +1,358 @@
+// redis-cp3 shared-client suite — end-to-end against a real Redis in Docker.
+//
+//   python test_shared_suite.py
+//
+// Phases:
+//   1. local wrapper semantics (events, release-one-of-two, pubsub rejected)
+//   2. canonical key: absent db == /0 (one head), /1 separate, pool counts
+//      measured server-side via INFO clients (delta over the measuring
+//      connection itself)
+//   3. dead port: shared connect rejects + evicts, same-wrapper retry after
+//      a fake RESP peer appears succeeds, fresh wrapper rejects again once
+//      the peer is gone
+//   4. 20 file-form Workers, each createClient(shared:true, concurrency:4):
+//      server-side connections == 4 while all 20 hold wrappers, zero
+//      SET/GET mismatches, common INCR counter == 20*25, one worker's
+//      release leaves the pool at 4 for the others, all-release drops to 0
+//   5. shared:false workers: separate pools (3 workers x concurrency 2 == 6)
+//
+// Worker handles cannot be stored in arrays/class fields on CP3 (see the
+// server-multithreaded example), so the 20 handles below are explicit
+// top-level consts that live for the whole process.
+
+import console from "std/console";
+import process from "std/process";
+import { createTcpServer } from "std/network";
+import { createClient, RedisClient } from "redis";
+
+const URL = "redis://127.0.0.1:16380";
+
+// ---- small local helpers (package internals are not exported) ----------------
+
+function sliceRange2(buffer: string, start: isize, end: isize): string {
+  const s = buffer.slice(parseTo<f64>(start), parseTo<f64>(end));
+  return s ?? "";
+}
+
+function parseConnectedClients(text: string): i64 {
+  const marker = "connected_clients:";
+  const start = text.indexOf(marker);
+  if (start < 0) throw new Error("INFO reply missing connected_clients");
+  const len: isize = parseTo<isize>(text.length);
+  const digitsStart: isize = parseTo<isize>(start + parseTo<isize>(marker.length));
+  let end: isize = digitsStart;
+  while (end < len) {
+    const ch = text.charAt(parseTo<usize>(end));
+    if (ch < "0" || ch > "9") break;
+    end = end + 1;
+  }
+  return parseTo<i64>(sliceRange2(text, digitsStart, end));
+}
+
+// Server-side client count minus the measuring connection itself.
+async function poolConnections(measure: RedisClient): Promise<i64> {
+  const frame = await measure.sendCommand(["INFO", "clients"]);
+  return parseConnectedClients(frame.text) - 1;
+}
+
+// Poll until the pool (delta over `measure`) reaches `expected` (<= ~8s).
+async function waitForPool(measure: RedisClient, expected: i64): Promise<i64> {
+  let last: i64 = -1;
+  for (let i: i32 = 0; i < 80; i = i + 1) {
+    last = await poolConnections(measure);
+    if (last === expected) return last;
+    await sleep(100);
+  }
+  return last;
+}
+
+// ---- worker reply routing -------------------------------------------------------
+
+const phase1 = Promise.withResolvers<string>();
+const phase2 = Promise.withResolvers<string>();
+const phase3 = Promise.withResolvers<string>();
+const phase4 = Promise.withResolvers<string>();
+const phase5 = Promise.withResolvers<string>();
+const phase6 = Promise.withResolvers<string>();
+
+let replyCount: i32 = 0;
+let startOkCount: i32 = 0;
+let mismatchTotal: i32 = 0;
+let pingOkCount: i32 = 0;
+let releaseOkCount: i32 = 0;
+
+function resolveAll(): undefined {
+  phase1.resolve("done");
+  phase2.resolve("done");
+  phase3.resolve("done");
+  phase4.resolve("done");
+  phase5.resolve("done");
+  phase6.resolve("done");
+  return undefined;
+}
+
+function route(workerIdx: i32, msg: string): undefined {
+  replyCount = replyCount + 1;
+  console.log("WORKER-REPLY", workerIdx, msg);
+  if (msg.indexOf(":start-ok:mismatch=") >= 0) {
+    startOkCount = startOkCount + 1;
+    const marker = "mismatch=";
+    const at = msg.indexOf(marker);
+    const digits = sliceRange2(msg, parseTo<isize>(at + parseTo<isize>(marker.length)), parseTo<isize>(msg.length));
+    mismatchTotal = mismatchTotal + parseTo<i32>(parseTo<i64>(digits));
+  }
+  if (msg.indexOf(":ping-ok:") >= 0) pingOkCount = pingOkCount + 1;
+  if (msg.indexOf(":release-ok") >= 0) releaseOkCount = releaseOkCount + 1;
+  if (replyCount === 20) phase1.resolve("done");
+  else if (replyCount === 21) phase2.resolve("done");
+  else if (replyCount === 24) phase3.resolve("done");
+  else if (replyCount === 44) phase4.resolve("done");
+  else if (replyCount === 47) phase5.resolve("done");
+  else if (replyCount === 50) phase6.resolve("done");
+  return undefined;
+}
+
+// ---- main -----------------------------------------------------------------------
+
+async function main(): Promise<undefined> {
+  // Fresh keys for the counter/mismatch assertions below.
+  const prep = createClient(URL);
+  await prep.connect();
+  await prep.flushdb();
+  await prep.disconnect();
+
+  // -- phase 1: local wrapper semantics
+  let aReady = 0;
+  let aEnd = 0;
+  const a = createClient(URL, { concurrency: 2, shared: true });
+  a.onReady((): undefined => { aReady = aReady + 1; return undefined; });
+  a.onEnd((): undefined => { aEnd = aEnd + 1; return undefined; });
+  await a.connect();
+  console.log("CASE shared-local-ready:", aReady, a.isReady(), await a.echo("a-ok"));
+
+  let subRejected = false;
+  try { await a.subscribe("chan"); } catch { subRejected = true; }
+  console.log("CASE shared-subscribe-rejected:", subRejected);
+  let psubRejected = false;
+  try { await a.psubscribe("chan:*"); } catch { psubRejected = true; }
+  console.log("CASE shared-psubscribe-rejected:", psubRejected);
+
+  let bEnd = 0;
+  const b = createClient(URL, { concurrency: 7, shared: true });
+  b.onEnd((): undefined => { bEnd = bEnd + 1; return undefined; });
+  await b.connect();
+  console.log("CASE shared-second-wrapper:", await b.echo("b-ok"));
+
+  await a.quit();
+  console.log("CASE shared-quit-releases-one:", aEnd, a.isReady(), await b.echo("b-still-ok"));
+  let aCmdRejected = false;
+  try { await a.echo("x"); } catch { aCmdRejected = true; }
+  console.log("CASE shared-released-wrapper-rejects:", aCmdRejected);
+  await b.disconnect();
+  console.log("CASE shared-local-end-both:", aEnd, bEnd);
+
+  // -- phase 2: canonical key (absent db == /0), server-side pool counts
+  const measure = createClient(URL);
+  await measure.connect();
+  const k1 = createClient("redis://127.0.0.1:16380", { concurrency: 2, shared: true });
+  const k2 = createClient("redis://127.0.0.1:16380/0", { concurrency: 2, shared: true });
+  await k1.connect();
+  await k2.connect();
+  console.log("CASE shared-key-db0-fold-connections:", await waitForPool(measure, 2));
+  await k1.quit();
+  await k2.quit();
+  console.log("CASE shared-key-all-released:", await waitForPool(measure, 0));
+
+  const k3 = createClient("redis://127.0.0.1:16380/1", { concurrency: 2, shared: true });
+  const k4 = createClient("redis://127.0.0.1:16380", { concurrency: 2, shared: true });
+  await k3.connect();
+  await k4.connect();
+  console.log("CASE shared-key-db1-separate-connections:", await waitForPool(measure, 4));
+  await k3.quit();
+  await k4.quit();
+  console.log("CASE shared-key-db1-released:", await waitForPool(measure, 0));
+
+  // -- phase 3: dead port rejects + evicts; same-wrapper retry succeeds
+  let deadErr = 0;
+  const dead = createClient("redis://127.0.0.1:16480", { concurrency: 2, shared: true });
+  dead.onError((err: string): undefined => { deadErr = deadErr + 1; return undefined; });
+  let deadRejected = false;
+  try { await dead.connect(); } catch { deadRejected = true; }
+  console.log("CASE shared-dead-rejected:", deadRejected, deadErr, dead.isReady());
+
+  const fakeServer = createTcpServer({});
+  fakeServer.on("connection", (socket) => {
+    socket.on("data", (chunk) => {
+      const text = `${chunk}`;
+      if (text.indexOf("QUIT") >= 0) {
+        socket.write("+OK\r\n");
+      } else {
+        socket.write("$4\r\npong\r\n");
+      }
+      return undefined;
+    });
+    socket.on("error", (err) => {
+      return undefined;
+    });
+    return undefined;
+  });
+  fakeServer.on("error", (err) => {
+    return undefined;
+  });
+  const fakeListening = Promise.withResolvers<string>();
+  fakeServer.listen(16480, () => { fakeListening.resolve("up"); return undefined; });
+  await fakeListening.promise;
+
+  await dead.connect();
+  console.log("CASE shared-dead-retry-same-wrapper:", await dead.ping("back-again"), deadErr, dead.isReady());
+  await dead.quit();
+  fakeServer.close();
+
+  let dead2Rejected = false;
+  const dead2 = createClient("redis://127.0.0.1:16480", { concurrency: 2, shared: true });
+  try { await dead2.echo("x"); } catch { dead2Rejected = true; }
+  console.log("CASE shared-dead-fresh-rejected:", dead2Rejected);
+
+  // -- phase 4: 20 workers over ONE shared pool of 4
+  const w0 = new Worker("./worker_impl.cp3");
+  const w1 = new Worker("./worker_impl.cp3");
+  const w2 = new Worker("./worker_impl.cp3");
+  const w3 = new Worker("./worker_impl.cp3");
+  const w4 = new Worker("./worker_impl.cp3");
+  const w5 = new Worker("./worker_impl.cp3");
+  const w6 = new Worker("./worker_impl.cp3");
+  const w7 = new Worker("./worker_impl.cp3");
+  const w8 = new Worker("./worker_impl.cp3");
+  const w9 = new Worker("./worker_impl.cp3");
+  const w10 = new Worker("./worker_impl.cp3");
+  const w11 = new Worker("./worker_impl.cp3");
+  const w12 = new Worker("./worker_impl.cp3");
+  const w13 = new Worker("./worker_impl.cp3");
+  const w14 = new Worker("./worker_impl.cp3");
+  const w15 = new Worker("./worker_impl.cp3");
+  const w16 = new Worker("./worker_impl.cp3");
+  const w17 = new Worker("./worker_impl.cp3");
+  const w18 = new Worker("./worker_impl.cp3");
+  const w19 = new Worker("./worker_impl.cp3");
+
+  w0.on("message", (msg) => { route(0, msg); return undefined; });
+  w1.on("message", (msg) => { route(1, msg); return undefined; });
+  w2.on("message", (msg) => { route(2, msg); return undefined; });
+  w3.on("message", (msg) => { route(3, msg); return undefined; });
+  w4.on("message", (msg) => { route(4, msg); return undefined; });
+  w5.on("message", (msg) => { route(5, msg); return undefined; });
+  w6.on("message", (msg) => { route(6, msg); return undefined; });
+  w7.on("message", (msg) => { route(7, msg); return undefined; });
+  w8.on("message", (msg) => { route(8, msg); return undefined; });
+  w9.on("message", (msg) => { route(9, msg); return undefined; });
+  w10.on("message", (msg) => { route(10, msg); return undefined; });
+  w11.on("message", (msg) => { route(11, msg); return undefined; });
+  w12.on("message", (msg) => { route(12, msg); return undefined; });
+  w13.on("message", (msg) => { route(13, msg); return undefined; });
+  w14.on("message", (msg) => { route(14, msg); return undefined; });
+  w15.on("message", (msg) => { route(15, msg); return undefined; });
+  w16.on("message", (msg) => { route(16, msg); return undefined; });
+  w17.on("message", (msg) => { route(17, msg); return undefined; });
+  w18.on("message", (msg) => { route(18, msg); return undefined; });
+  w19.on("message", (msg) => { route(19, msg); return undefined; });
+
+  w0.on("error", (err) => { console.log("WORKER-ERROR 0:", `${err}`); resolveAll(); return undefined; });
+  w1.on("error", (err) => { console.log("WORKER-ERROR 1:", `${err}`); resolveAll(); return undefined; });
+  w2.on("error", (err) => { console.log("WORKER-ERROR 2:", `${err}`); resolveAll(); return undefined; });
+  w3.on("error", (err) => { console.log("WORKER-ERROR 3:", `${err}`); resolveAll(); return undefined; });
+  w4.on("error", (err) => { console.log("WORKER-ERROR 4:", `${err}`); resolveAll(); return undefined; });
+  w5.on("error", (err) => { console.log("WORKER-ERROR 5:", `${err}`); resolveAll(); return undefined; });
+  w6.on("error", (err) => { console.log("WORKER-ERROR 6:", `${err}`); resolveAll(); return undefined; });
+  w7.on("error", (err) => { console.log("WORKER-ERROR 7:", `${err}`); resolveAll(); return undefined; });
+  w8.on("error", (err) => { console.log("WORKER-ERROR 8:", `${err}`); resolveAll(); return undefined; });
+  w9.on("error", (err) => { console.log("WORKER-ERROR 9:", `${err}`); resolveAll(); return undefined; });
+  w10.on("error", (err) => { console.log("WORKER-ERROR 10:", `${err}`); resolveAll(); return undefined; });
+  w11.on("error", (err) => { console.log("WORKER-ERROR 11:", `${err}`); resolveAll(); return undefined; });
+  w12.on("error", (err) => { console.log("WORKER-ERROR 12:", `${err}`); resolveAll(); return undefined; });
+  w13.on("error", (err) => { console.log("WORKER-ERROR 13:", `${err}`); resolveAll(); return undefined; });
+  w14.on("error", (err) => { console.log("WORKER-ERROR 14:", `${err}`); resolveAll(); return undefined; });
+  w15.on("error", (err) => { console.log("WORKER-ERROR 15:", `${err}`); resolveAll(); return undefined; });
+  w16.on("error", (err) => { console.log("WORKER-ERROR 16:", `${err}`); resolveAll(); return undefined; });
+  w17.on("error", (err) => { console.log("WORKER-ERROR 17:", `${err}`); resolveAll(); return undefined; });
+  w18.on("error", (err) => { console.log("WORKER-ERROR 18:", `${err}`); resolveAll(); return undefined; });
+  w19.on("error", (err) => { console.log("WORKER-ERROR 19:", `${err}`); resolveAll(); return undefined; });
+
+  w0.postMessage("start-shared:0");
+  w1.postMessage("start-shared:1");
+  w2.postMessage("start-shared:2");
+  w3.postMessage("start-shared:3");
+  w4.postMessage("start-shared:4");
+  w5.postMessage("start-shared:5");
+  w6.postMessage("start-shared:6");
+  w7.postMessage("start-shared:7");
+  w8.postMessage("start-shared:8");
+  w9.postMessage("start-shared:9");
+  w10.postMessage("start-shared:10");
+  w11.postMessage("start-shared:11");
+  w12.postMessage("start-shared:12");
+  w13.postMessage("start-shared:13");
+  w14.postMessage("start-shared:14");
+  w15.postMessage("start-shared:15");
+  w16.postMessage("start-shared:16");
+  w17.postMessage("start-shared:17");
+  w18.postMessage("start-shared:18");
+  w19.postMessage("start-shared:19");
+  await phase1.promise;
+  console.log("CASE shared-workers-start:", startOkCount, mismatchTotal);
+  console.log("CASE shared-workers-counter:", await measure.get("shared-test:counter"));
+  console.log("CASE shared-workers-connections:", await waitForPool(measure, 4));
+
+  // One worker releases; the other 19 keep the same pool of 4.
+  w0.postMessage("release");
+  await phase2.promise;
+  console.log("CASE shared-worker-release-one:", releaseOkCount);
+  w1.postMessage("ping");
+  w5.postMessage("ping");
+  w19.postMessage("ping");
+  await phase3.promise;
+  console.log("CASE shared-workers-others-ok:", pingOkCount);
+  console.log("CASE shared-workers-still-four:", await waitForPool(measure, 4));
+
+  // All release; connections drop to zero.
+  w0.postMessage("release");
+  w1.postMessage("release");
+  w2.postMessage("release");
+  w3.postMessage("release");
+  w4.postMessage("release");
+  w5.postMessage("release");
+  w6.postMessage("release");
+  w7.postMessage("release");
+  w8.postMessage("release");
+  w9.postMessage("release");
+  w10.postMessage("release");
+  w11.postMessage("release");
+  w12.postMessage("release");
+  w13.postMessage("release");
+  w14.postMessage("release");
+  w15.postMessage("release");
+  w16.postMessage("release");
+  w17.postMessage("release");
+  w18.postMessage("release");
+  w19.postMessage("release");
+  await phase4.promise;
+  console.log("CASE shared-workers-all-released:", await waitForPool(measure, 0));
+
+  // -- phase 5: shared:false workers keep separate pools (3 x 2 == 6)
+  w0.postMessage("start-local:0");
+  w1.postMessage("start-local:1");
+  w2.postMessage("start-local:2");
+  await phase5.promise;
+  console.log("CASE shared-false-separate-pools:", await waitForPool(measure, 6));
+  w0.postMessage("release");
+  w1.postMessage("release");
+  w2.postMessage("release");
+  await phase6.promise;
+  console.log("CASE shared-false-all-released:", await waitForPool(measure, 0));
+
+  await measure.disconnect();
+  console.log("ALL SHARED CASES DONE");
+  process.exit(0);
+  return undefined;
+}
+
+await main();

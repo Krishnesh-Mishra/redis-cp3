@@ -6,12 +6,12 @@
 
 ### Requirements
 
-- CP3 **v0.4.0 or newer** (native types; format-3 packages)
+- CP3 **v0.4.1 or newer** (native types; format-3 packages)
 - A Redis-compatible server reachable over IPv4 TCP
 
 ### Install
 
-Download `redis.cp3pak` from the [v0.2.2 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.2.2), then install it with CP3:
+Download `redis.cp3pak` from the [v0.3.0 release](https://github.com/Krishnesh-Mishra/redis-cp3/releases/tag/v0.3.0), then install it with CP3:
 
 ```sh
 cp3 install redis.cp3pak
@@ -64,6 +64,34 @@ await redis.connect();
 The pool distributes commands across its connections in round-robin order. `concurrency` defaults to `1` and accepts a whole number from `0` to `255`; `0` uses one connection for now. A pool may help with some workloads on multithreaded Redis-compatible servers, such as Dragonfly or Valkey, but the benefit depends on the server, its configuration, and the workload. It does not guarantee faster commands.
 
 Each connection keeps replies matched to its own commands. Across different connections, commands can be processed in a different order than they were issued. Use `await` when one operation must finish before the next begins.
+
+## Shared clients: one pool for many workers
+
+In a multithreaded CP3 program the default above is per-caller: 20 workers calling `createClient(url, { concurrency: 16 })` build 20 independent pool heads — up to 320 server connections. Pass `shared: true` instead and every worker gets a lightweight local wrapper over ONE underlying pool head, created exactly once on a dedicated owner thread (the CP3 `SharedResource` runtime). Commands issued on any wrapper are forwarded to the owner thread, where the pool's sockets live, and completions are delivered back on the caller's loop:
+
+```ts
+// in each worker (or on the main thread):
+const redis = createClient("redis://127.0.0.1:6379", { concurrency: 16, shared: true });
+await redis.connect();
+await redis.set("key", "value", new SetOptions());
+```
+
+`shared` defaults to `false` (also when the option is omitted), which is exactly the per-caller behavior described above.
+
+**Which wrappers share a head?** The sharing key is built from the merged, defaulted connection fields — host and port after URL normalization (defaults `127.0.0.1` / `6379`), username and password exactly as parsed from the URL/options (no percent-decoding is added), and the database index with "absent" folded to `0` (so `redis://host:6379` and `redis://host:6379/0` share). Two wrappers share iff those fields match. `concurrency` and `connectTimeout` are **not** in the key: the first shared caller to create the head wins for pool sizing and connect timeout, and later callers join that head as-is. The runtime hashes the key (with the package and type) with SHA-256 and retains only the digest.
+
+**Wrapper semantics**
+
+| Aspect | Shared wrapper behavior |
+| --- | --- |
+| Commands | Full `RedisClient` surface (`get`/`set`/`echo`/`sendCommand`/…) forwarded to the one head. A raw `sendCommand(["QUIT"])` is refused. |
+| `quit()` / `disconnect()` / `release()` | Release ONLY this wrapper's reference. The shared pool keeps serving every other wrapper and is destroyed only when the last wrapper releases. |
+| `connect()` failure | If the head cannot be created (e.g. dead port), the awaiting `connect()`/command rejects and the failed entry is evicted: the next `connect()`/command — on the same wrapper or a fresh one — retries creation from scratch. |
+| Events | Worker-local: handlers registered on a wrapper fire on that wrapper's own loop/lifecycle only (`ready` when this wrapper acquired the head, `error` when its creation attempt failed, `end` when this wrapper released). Head lifecycle events are not fanned out, and `close` is never emitted locally; an unexpected head loss surfaces as a rejected command instead. |
+| Pub/Sub | Not available: `subscribe()`/`psubscribe()` (and `onMessage`/`onPatternMessage` registration) throw a clear error, because subscription mode is per-connection state. Use a separate non-shared client for subscriptions. |
+| `isReady()` | Reports this wrapper's local state (acquired and not released). |
+
+Shared clients require a CP3 compiler/runtime with `SharedResource` support (`std/concurrency`). The end-to-end shared harness is `python test_shared_suite.py`.
 
 ## Connection lifecycle events
 

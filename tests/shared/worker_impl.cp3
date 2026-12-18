@@ -1,0 +1,102 @@
+// redis-cp3 shared-suite worker implementation (file-form Worker).
+//
+// One instance of this file runs per worker thread with its own module
+// state (`client`, `idx` below). The supervisor (index.cp3) drives phases
+// over the Thread<string, string> channel:
+//
+//   "start-shared:<idx>"  createClient(shared, concurrency 4), connect,
+//                         25 rounds of SET/GET-verify on a per-worker key
+//                         plus INCR of a common counter, then reply
+//                         "<idx>:start-ok:mismatch=<n>" (client STAYS open)
+//   "start-local:<idx>"   createClient(shared:false, concurrency 2), connect,
+//                         reply "<idx>:start-local-ok" (client stays open)
+//   "ping"                echo roundtrip if a client is held, then reply
+//                         "<idx>:ping-ok:<echoed>" / "<idx>:ping-released"
+//   "release"             quit() the held client (release-only when shared),
+//                         reply "<idx>:release-ok" / "<idx>:release-already"
+//
+// A thrown error replies "<idx>:err:<message>" so the supervisor's phase
+// counters show the failure instead of hanging.
+
+import { createClient, SetOptions, RedisClient } from "redis";
+
+const REDIS_URL = "redis://127.0.0.1:16380";
+const ROUNDS: i32 = 25;
+
+let client: RedisClient | undefined = undefined;
+let idx: i32 = -1;
+
+function sliceRange2(buffer: string, start: isize, end: isize): string {
+  const s = buffer.slice(parseTo<f64>(start), parseTo<f64>(end));
+  return s ?? "";
+}
+
+function parseIndex(msg: string): i32 {
+  const colon = msg.indexOf(":");
+  const digits = sliceRange2(msg, colon + 1, parseTo<isize>(msg.length));
+  return parseTo<i32>(parseTo<i64>(digits));
+}
+
+async function dispatch(thread: Thread<string, string>, msg: string): Promise<undefined> {
+  try {
+    if (msg.indexOf("start-shared:") === 0) {
+      idx = parseIndex(msg);
+      const c = createClient(REDIS_URL, { concurrency: 4, shared: true });
+      client = c;
+      await c.connect();
+      let mismatches: i32 = 0;
+      for (let i: i32 = 0; i < ROUNDS; i = i + 1) {
+        const key = "shared-test:w" + String(idx);
+        const value = "v" + String(idx) + "-" + String(i);
+        await c.set(key, value, new SetOptions());
+        const got = await c.get(key);
+        if (got !== value) {
+          mismatches = mismatches + 1;
+        }
+        await c.incr("shared-test:counter");
+      }
+      thread.postMessage(String(idx) + ":start-ok:mismatch=" + String(mismatches));
+      return undefined;
+    }
+    if (msg.indexOf("start-local:") === 0) {
+      idx = parseIndex(msg);
+      const c = createClient(REDIS_URL, { concurrency: 2, shared: false });
+      client = c;
+      await c.connect();
+      thread.postMessage(String(idx) + ":start-local-ok");
+      return undefined;
+    }
+    if (msg === "ping") {
+      const c = client;
+      if (c === undefined) {
+        thread.postMessage(String(idx) + ":ping-released");
+        return undefined;
+      }
+      const echoed = await c.echo("still-here");
+      thread.postMessage(String(idx) + ":ping-ok:" + echoed);
+      return undefined;
+    }
+    if (msg === "release") {
+      const c = client;
+      if (c === undefined) {
+        thread.postMessage(String(idx) + ":release-already");
+        return undefined;
+      }
+      client = undefined;
+      await c.quit();
+      thread.postMessage(String(idx) + ":release-ok");
+      return undefined;
+    }
+    thread.postMessage(String(idx) + ":unknown:" + msg);
+    return undefined;
+  } catch (err) {
+    thread.postMessage(String(idx) + ":err:" + `${err}`);
+    return undefined;
+  }
+}
+
+export default (thread: Thread<string, string>) => {
+  thread.on("message", (msg: string): undefined => {
+    dispatch(thread, msg);
+  });
+};
